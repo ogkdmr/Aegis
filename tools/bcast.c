@@ -1,4 +1,5 @@
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <assert.h>
 #include <string.h>
 #include <stdlib.h>
@@ -18,6 +19,12 @@
 
 static double get_elapsed(struct timespec t1, struct timespec t2);
 
+/* tar exits 1 for warnings (e.g. a file changed while read), 2 for errors. */
+static int tar_failed(int status)
+{
+    return status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) >= 2;
+}
+
 int main(int argc, char **argv) {
     struct timespec start, end;
     const char *destdir;
@@ -31,9 +38,12 @@ int main(int argc, char **argv) {
     /* Parse args BEFORE MPI_Init — some implementations rewrite argv. */
     int positional[2];
     int npos = 0;
+    char *files_from = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--no-root-write") == 0) {
             no_root_write = 1;
+        } else if (strcmp(argv[i], "--files-from") == 0 && i + 1 < argc) {
+            files_from = strdup(argv[++i]);
         } else {
             if (npos < 2) positional[npos] = i;
             npos++;
@@ -49,7 +59,11 @@ int main(int argc, char **argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
     if (npos < 1) {
-        if (rank == 0) fprintf(stderr, "Usage: bcast [--no-root-write] <src> [dest]\n");
+        if (rank == 0) {
+            fprintf(stderr, "Usage: bcast [--no-root-write] [--files-from LIST] <src> [dest]\n"
+                            "  Copies <src> into <dest> on every rank. With --files-from, copies\n"
+                            "  only the entries named in LIST (paths relative to <src>) into <dest>.\n");
+        }
         MPI_Finalize();
         return 1;
     }
@@ -62,24 +76,29 @@ int main(int argc, char **argv) {
         int last_idx = strlen(srcpath) - 1;
         if (srcpath[last_idx] == '/') srcpath[last_idx] = '\0';
 
-        char *dup = strdup(srcpath);
-        char *slash = strrchr(dup, '/');
-        char *left, *right;
-
-        if (slash != NULL) {
-            *slash = '\0';
-            left = dup;
-            right = slash + 1;
+        if (files_from) {
+            // Only the listed entries, relative to srcpath
+            snprintf(command, sizeof(command), "tar -C %s -cf - -T %s", srcpath, files_from);
         } else {
-            left = ".";
-            right = dup;
-            // Use cwd as base if no path provided
-        }
+            char *dup = strdup(srcpath);
+            char *slash = strrchr(dup, '/');
+            char *left, *right;
 
-        snprintf(command, sizeof(command), "tar -C %s -cf - %s", left, right);
+            if (slash != NULL) {
+                *slash = '\0';
+                left = dup;
+                right = slash + 1;
+            } else {
+                left = ".";
+                right = dup;
+                // Use cwd as base if no path provided
+            }
+
+            snprintf(command, sizeof(command), "tar -C %s -cf - %s", left, right);
+            free(dup);
+        }
         archive = popen(command, "r");
         CHECK_ERROR(!archive, "popen (read)");
-        free(dup);
 
         printf("bcast: Broadcasting %s to %s ()...\n", srcpath, destdir);
     }
@@ -149,15 +168,18 @@ int main(int argc, char **argv) {
         total_bytes += chunk_size;
     }
 
-    if (rank == 0) {
-        pclose(archive);
+    if (rank == 0 && tar_failed(pclose(archive))) {
+        fprintf(stderr, "bcast: reading %s failed (tar error)\n", srcpath);
+        MPI_Abort(MPI_COMM_WORLD, 1);
     }
-    if (dest) {
-        pclose(dest);
+    if (dest && tar_failed(pclose(dest))) {
+        fprintf(stderr, "Rank %d: extracting into %s failed (tar error)\n", rank, destdir);
+        MPI_Abort(MPI_COMM_WORLD, 1);
     }
     free(buf);
     free(srcpath);
     free(destpath);
+    free(files_from);
 
     // --- TIMING ---
     clock_gettime(CLOCK_MONOTONIC, &end);
