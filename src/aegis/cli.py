@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .config import AegisConfig, load_config, merge_cli_args, _normalize_models
+from .config import AegisConfig, load_config, merge_cli_args, validate_config, _normalize_models
 from .launcher import launch_instances, stage_conda_env, stage_apptainer_image, stage_weights, set_verbose as _launcher_set_verbose
 from .registry import ServiceRegistryClient, ServiceStatus
 from .scheduler import (
@@ -33,6 +33,10 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--tensor-parallel-size", type=int, dest="tensor_parallel_size",
         help="Number of GPUs per instance",
+    )
+    parser.add_argument(
+        "--pipeline-parallel-size", type=int, dest="pipeline_parallel_size",
+        help="Pipeline stages per instance (tiles per instance = TP x PP)",
     )
     parser.add_argument(
         "--port-start", type=int, dest="port_start",
@@ -66,6 +70,10 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         help="Path to a conda-pack tarball to distribute and activate on all nodes",
     )
     parser.add_argument(
+        "--frameworks-module", type=str, dest="frameworks_module",
+        help="Pinned module providing vLLM (e.g. frameworks/2026.1.0), loaded on every node",
+    )
+    parser.add_argument(
         "--apptainer-image", type=str, dest="apptainer_image",
         help="Path to an Apptainer image to distribute and use for vllm commands",
     )
@@ -85,12 +93,17 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
 
 def _build_config(args) -> AegisConfig:
     """Build an AegisConfig from a config file + CLI overrides."""
-    if args.config:
-        config = load_config(args.config)
-    else:
-        config = AegisConfig()
-    merge_cli_args(config, args)
-    _normalize_models(config)
+    try:
+        if args.config:
+            config = load_config(args.config)
+        else:
+            config = AegisConfig()
+        merge_cli_args(config, args)
+        _normalize_models(config)
+        validate_config(config)
+    except ValueError as exc:
+        print(f"Error: invalid configuration: {exc}", file=sys.stderr)
+        sys.exit(1)
     return config
 
 

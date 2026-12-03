@@ -1,7 +1,6 @@
 """Core orchestration: stage weights, launch vLLM instances."""
 
 import errno
-import math
 import os
 import shlex
 import subprocess
@@ -10,11 +9,12 @@ import tempfile
 import time
 import urllib.request
 import urllib.error
+from dataclasses import dataclass
 from pathlib import Path
 
 from jinja2 import Environment, PackageLoader
 
-from .config import AegisConfig, GPUS_PER_NODE, ModelConfig
+from .config import AegisConfig, ModelConfig
 
 _verbose = False
 
@@ -325,6 +325,41 @@ def _popen_with_retry(cmd: list[str]) -> subprocess.Popen:
     raise RuntimeError("unreachable")  # pragma: no cover
 
 
+@dataclass
+class Instance:
+    """Placement of one vLLM instance."""
+    model: ModelConfig
+    index: int                       # instance number within its model
+    nodes: list[str]                 # nodes[0] runs the API server
+    port: int
+    ze_affinity_mask: str | None     # tile slice; None for multi-node instances
+
+
+def plan_instances(config: AegisConfig, nodes: list[str]) -> list[Instance]:
+    """Assign every instance its nodes, port and tile slice.
+
+    Instances smaller than a node are packed instances_per_node to a node,
+    each on its own slice of tiles_per_instance tiles and its own port.
+    Instances of k whole nodes get k consecutive nodes. Each model starts
+    on a fresh node.
+    """
+    plan = []
+    node_offset = 0
+    for m in config.models:
+        tiles, npi, iph = m.tiles_per_instance, m.nodes_per_instance, m.instances_per_node
+        for j in range(m.instances):
+            if npi > 1:
+                start = node_offset + j * npi
+                plan.append(Instance(m, j, nodes[start:start + npi], config.port_start, None))
+            else:
+                slot = j % iph
+                mask = ",".join(str(t) for t in range(slot * tiles, (slot + 1) * tiles))
+                node = nodes[node_offset + j // iph]
+                plan.append(Instance(m, j, [node], config.port_start + slot, mask))
+        node_offset += m.nodes_needed
+    return plan
+
+
 def launch_instances(
     config: AegisConfig,
     staging_times: dict[str, float] | None = None,
@@ -357,96 +392,73 @@ def launch_instances(
     endpoint_models: dict[tuple[str, int], str] = {}
     tmp_files = []
     instance_idx = 0
-    node_offset = 0
 
-    for model_cfg in config.models:
-        npi = model_cfg.nodes_per_instance   # ceil(TP/12); ≥1
-        iph = model_cfg.instances_per_node   # 12//TP when TP<12; else 1
+    for inst in plan_instances(config, nodes):
+        model_cfg, j, port = inst.model, inst.index, inst.port
+        ze_affinity_mask = inst.ze_affinity_mask
+        instance_nodes = inst.nodes
 
-        for j in range(model_cfg.instances):
-            if npi > 1:
-                # Large TP: one instance spans multiple nodes — use all GPUs
-                node_start = node_offset + j * npi
-                instance_nodes = nodes[node_start : node_start + npi]
-                ze_affinity_mask = None
-                port = config.port_start
-            else:
-                # Small TP: pack iph instances per node with GPU sub-slicing
-                node_idx = node_offset + (j // iph)
-                slot_idx = j % iph
-                instance_nodes = [nodes[node_idx]]
-                gpu_start = slot_idx * model_cfg.tensor_parallel_size
-                ze_affinity_mask = ",".join(
-                    str(i) for i in range(gpu_start, gpu_start + model_cfg.tensor_parallel_size)
-                )
-                port = config.port_start + slot_idx
+        # Each instance gets its own script (unique port + affinity mask)
+        script_content = template.render(
+            model=model_cfg.model,
+            tensor_parallel_size=model_cfg.tensor_parallel_size,
+            port=port,
+            hf_home=config.hf_home,
+            extra_vllm_args=model_cfg.extra_vllm_args,
+            conda_env=config.conda_env,
+            apptainer_image=config.apptainer_image,
+            ze_affinity_mask=ze_affinity_mask,
+            modelinfo_cache_script=str(
+                _project_root() / "tools" / "vllm_build_all_modelinfo_caches.py"
+            ),
+        )
+        script_file = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".sh",
+            prefix=f"aegis_{model_cfg.model.replace('/', '_')}_i{j}_",
+            dir=shared_tmpdir, delete=False,
+        )
+        script_file.write(script_content)
+        script_file.close()
+        os.chmod(script_file.name, 0o755)
+        tmp_files.append(script_file.name)
 
-            # Each instance gets its own script (unique port + affinity mask)
-            script_content = template.render(
-                model=model_cfg.model,
-                tensor_parallel_size=model_cfg.tensor_parallel_size,
-                port=port,
-                hf_home=config.hf_home,
-                extra_vllm_args=model_cfg.extra_vllm_args,
-                conda_env=config.conda_env,
-                apptainer_image=config.apptainer_image,
-                ze_affinity_mask=ze_affinity_mask,
-                modelinfo_cache_script=str(
-                    _project_root() / "tools" / "vllm_build_all_modelinfo_caches.py"
-                ),
-            )
-            script_file = tempfile.NamedTemporaryFile(
-                mode="w", suffix=".sh",
-                prefix=f"aegis_{model_cfg.model.replace('/', '_')}_i{j}_",
+        head_node = instance_nodes[0]
+        endpoints.append((head_node, port))
+        endpoint_models[(head_node, port)] = model_cfg.model
+
+        af_msg = f" ZE_AFFINITY_MASK={ze_affinity_mask}" if ze_affinity_mask else ""
+        _vlog(f"  [instance {instance_idx}] {model_cfg.model} "
+              f"node={head_node} port={port}{af_msg}")
+
+        # Launch via mpiexec — one invocation per instance
+        if len(instance_nodes) > 1:
+            hostfile = tempfile.NamedTemporaryFile(
+                mode="w", suffix=".hosts",
+                prefix=f"aegis_hosts_i{j}_",
                 dir=shared_tmpdir, delete=False,
             )
-            script_file.write(script_content)
-            script_file.close()
-            os.chmod(script_file.name, 0o755)
-            tmp_files.append(script_file.name)
+            for n in instance_nodes:
+                hostfile.write(f"{n}\n")
+            hostfile.close()
+            tmp_files.append(hostfile.name)
+            mpi_cmd = [
+                "mpiexec", "-ppn", "1",
+                "--hostfile", hostfile.name,
+                "-o", f"{log_dir}/%r/%h/out.%R",
+                script_file.name,
+            ]
+        else:
+            mpi_cmd = [
+                "mpiexec", "-n", "1",
+                "--host", head_node,
+                "-o", f"{log_dir}/%r/%h/out.%R",
+                script_file.name,
+            ]
 
-            head_node = instance_nodes[0]
-            endpoints.append((head_node, port))
-            endpoint_models[(head_node, port)] = model_cfg.model
+        _vlog(f"  [mpiexec] {shlex.join(mpi_cmd)}")
+        _popen_with_retry(mpi_cmd)
 
-            af_msg = f" ZE_AFFINITY_MASK={ze_affinity_mask}" if ze_affinity_mask else ""
-            _vlog(f"  [instance {instance_idx}] {model_cfg.model} "
-                  f"node={head_node} port={port}{af_msg}")
-
-            # Launch via mpiexec — one invocation per instance
-            if npi > 1:
-                hostfile = tempfile.NamedTemporaryFile(
-                    mode="w", suffix=".hosts",
-                    prefix=f"aegis_hosts_i{j}_",
-                    dir=shared_tmpdir, delete=False,
-                )
-                for n in instance_nodes:
-                    hostfile.write(f"{n}\n")
-                hostfile.close()
-                tmp_files.append(hostfile.name)
-                mpi_cmd = [
-                    "mpiexec", "-ppn", "1",
-                    "--hostfile", hostfile.name,
-                    "-o", f"{log_dir}/%r/%h/out.%R",
-                    script_file.name,
-                ]
-            else:
-                mpi_cmd = [
-                    "mpiexec", "-n", "1",
-                    "--host", head_node,
-                    "-o", f"{log_dir}/%r/%h/out.%R",
-                    script_file.name,
-                ]
-
-            _vlog(f"  [mpiexec] {shlex.join(mpi_cmd)}")
-            _popen_with_retry(mpi_cmd)
-
-            instance_idx += 1
-
-        # Advance node_offset by the nodes consumed by this model
-        node_offset += math.ceil(
-            model_cfg.instances * model_cfg.tensor_parallel_size / GPUS_PER_NODE
-        )
+        instance_idx += 1
 
     total_instances = instance_idx
     t_wait_start = time.monotonic()
