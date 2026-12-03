@@ -402,9 +402,16 @@ def launch_instances(
         script_content = template.render(
             model=model_cfg.model,
             tensor_parallel_size=model_cfg.tensor_parallel_size,
+            pipeline_parallel_size=model_cfg.pipeline_parallel_size,
             port=port,
             hf_home=config.hf_home,
-            extra_vllm_args=model_cfg.extra_vllm_args,
+            extra_vllm_args=[shlex.quote(a) for a in model_cfg.extra_vllm_args],
+            env={k: shlex.quote(v) for k, v in model_cfg.env.items()},
+            dtype=model_cfg.dtype,
+            enforce_eager=model_cfg.enforce_eager,
+            trust_remote_code=model_cfg.trust_remote_code,
+            numa=model_cfg.numa,
+            prewarm=model_cfg.prewarm,
             conda_env=config.conda_env,
             apptainer_image=config.apptainer_image,
             ze_affinity_mask=ze_affinity_mask,
@@ -454,6 +461,10 @@ def launch_instances(
                 "-o", f"{log_dir}/%r/%h/out.%R",
                 script_file.name,
             ]
+        if model_cfg.numa == "none":
+            # mpiexec binds each rank to one hardware thread by default; with
+            # numa: socket0 the script's numactl widens that to socket 0.
+            mpi_cmd[1:1] = ["--cpu-bind", "none"]
 
         _vlog(f"  [mpiexec] {shlex.join(mpi_cmd)}")
         _popen_with_retry(mpi_cmd)

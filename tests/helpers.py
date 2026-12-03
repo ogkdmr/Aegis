@@ -40,3 +40,39 @@ def run_launch(config, nodes: list[str], tmp_path: Path, monkeypatch) -> dict:
         "launched": launched,
         "endpoints": Path(config.endpoints_file).read_text().splitlines(),
     }
+
+
+_STUBS = {
+    # Record the argv and environment vllm would start with.
+    "vllm": 'printf "%s\\0" "$@" > "$STUB_OUT/vllm.argv"; env > "$STUB_OUT/vllm.env"',
+    # Drop numactl's options and run the command it wraps.
+    "numactl": 'while [[ "$1" == --* ]]; do shift; done; exec "$@"',
+    "module": 'echo "module $*" >> "$STUB_OUT/module.log"',
+    "hostname": 'echo "$STUB_HOSTNAME"',
+    "getent": 'echo "10.0.0.${2:8:1}  $2"',  # fake_nodes(i) -> 10.0.0.i
+}
+
+
+def run_with_stubs(script: str, tmp_path: Path, hostname: str = "x1000c0s0b0n0") -> dict:
+    """Run a rendered instance script with vllm, numactl, module, hostname
+    and getent stubbed out; return vllm's argv and environment."""
+    import subprocess
+
+    stubs = tmp_path / "stubs"
+    out = tmp_path / "out"
+    stubs.mkdir(exist_ok=True)
+    out.mkdir(exist_ok=True)
+    for name, body in _STUBS.items():
+        (stubs / name).write_text(f"#!/bin/bash\n{body}\n")
+        (stubs / name).chmod(0o755)
+    path = tmp_path / "instance.sh"
+    path.write_text(script)
+    env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(tmp_path),
+           "STUB_OUT": str(out), "STUB_HOSTNAME": hostname}
+    # Non-login shell, so the real `module` function is not defined.
+    proc = subprocess.run(["bash", str(path)], env=env, capture_output=True, text=True, timeout=60)
+    argv_file = out / "vllm.argv"
+    argv = argv_file.read_text().split("\0")[:-1] if argv_file.exists() else None
+    env_file = out / "vllm.env"
+    vllm_env = dict(l.split("=", 1) for l in env_file.read_text().splitlines() if "=" in l) if env_file.exists() else None
+    return {"returncode": proc.returncode, "stderr": proc.stderr, "argv": argv, "env": vllm_env}
