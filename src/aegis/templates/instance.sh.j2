@@ -6,6 +6,7 @@
 {%- set pipeline_parallel_size = pipeline_parallel_size | default(1) -%}
 {%- set prewarm = prewarm | default(["harmony"]) -%}
 {%- set env = env | default({}) -%}
+{%- set nnodes = nnodes | default(1) -%}
 {%- set numactl = "numactl --cpunodebind=0 --membind=0 " if (numa | default("socket0")) == "socket0" else "" -%}
 {%- set container = "apptainer exec /tmp/" ~ apptainer_image.split('/')[-1] ~ " " if apptainer_image else "" -%}
 #!/bin/bash -l
@@ -101,6 +102,26 @@ export HF_HUB_CACHE="{{ hub_cache }}"
 {%- for name, value in env.items() %}
 export {{ name }}={{ value }}
 {%- endfor %}
+{%- if nnodes > 1 %}
+
+# Multi-node instance: node 0 serves the API, the other nodes run headless
+# workers. Each node finds its rank by matching its hostname to the group.
+case "$(hostname -s)" in
+{%- for host in group_hosts %}
+    {{ host }}) NODE_RANK={{ loop.index0 }} ;;
+{%- endfor %}
+    *) echo "Error: $(hostname -s) is not a node of this instance ({{ group_hosts | join(' ') }})" >&2; exit 1 ;;
+esac
+MASTER_ADDR=$(getent hosts {{ group_hosts[0] }}.hsn.cm.aurora.alcf.anl.gov | awk '{ print $1 }' | tr ' ' '\n' | sort | head -n 1)
+if [ -z "$MASTER_ADDR" ]; then
+    echo "Error: cannot resolve the HSN address of {{ group_hosts[0] }}" >&2
+    exit 1
+fi
+HEADLESS=""
+if [ "$NODE_RANK" -gt 0 ]; then
+    HEADLESS="--headless"
+fi
+{%- endif %}
 
 {{ numactl }}{{ container }}vllm serve {{ serve_path or model }} \
 {%- if serve_path %}
@@ -121,9 +142,21 @@ export {{ name }}={{ value }}
 {%- if trust_remote_code %}
     --trust-remote-code \
 {%- endif %}
+{%- if nnodes > 1 %}
+    --nnodes {{ nnodes }} \
+    --node-rank "$NODE_RANK" \
+    --master-addr "$MASTER_ADDR" \
+    --master-port {{ master_port }} $HEADLESS \
+{%- endif %}
 {%- for arg in extra_vllm_args %}
     {{ arg }} \
 {%- endfor %}
 
 
+{% if nnodes > 1 -%}
+# vLLM does not exit on its own while serving. Exit non-zero so mpiexec
+# (--abort-on-failure, its default) also stops this instance's other nodes.
+exit 1
+{% else -%}
 exit 0
+{% endif -%}

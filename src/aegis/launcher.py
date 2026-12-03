@@ -15,7 +15,7 @@ from pathlib import Path
 
 from jinja2 import Environment, PackageLoader
 
-from .config import AegisConfig, ModelConfig
+from .config import GPUS_PER_NODE, AegisConfig, ModelConfig
 from .staging import GB, StagePlan, hub_cache, plan_staging, served_path
 
 _verbose = False
@@ -382,6 +382,16 @@ def plan_instances(config: AegisConfig, nodes: list[str]) -> list[Instance]:
     return plan
 
 
+def _master_port(config: AegisConfig) -> int:
+    """torch.distributed port on node 0 of multi-node instances.
+
+    The first port above the API ports Aegis can assign on a node
+    (port_start .. port_start+11), skipping the registry port.
+    """
+    port = config.port_start + GPUS_PER_NODE
+    return port + 1 if port == config.registry_port else port
+
+
 def launch_instances(
     config: AegisConfig,
     staging_times: dict[str, float] | None = None,
@@ -414,6 +424,7 @@ def launch_instances(
     endpoint_models: dict[tuple[str, int], str] = {}
     tmp_files = []
     instance_idx = 0
+    master_port = _master_port(config)
 
     for inst in plan_instances(config, nodes):
         model_cfg, j, port = inst.model, inst.index, inst.port
@@ -440,6 +451,9 @@ def launch_instances(
             hf_hub_offline=bool(model_cfg.model_source),
             serve_path=served_path(model_cfg, config.stage_dirs),
             hub_cache=hub_cache(model_cfg),
+            nnodes=len(instance_nodes),
+            group_hosts=[n.split(".")[0] for n in instance_nodes],
+            master_port=master_port,
             ze_affinity_mask=ze_affinity_mask,
             modelinfo_cache_script=str(
                 _project_root() / "tools" / "vllm_build_all_modelinfo_caches.py"
@@ -463,20 +477,13 @@ def launch_instances(
         _vlog(f"  [instance {instance_idx}] {model_cfg.model} "
               f"node={head_node} port={port}{af_msg}")
 
-        # Launch via mpiexec — one invocation per instance
+        # Launch via mpiexec — one invocation per instance. A multi-node
+        # instance is one mpiexec over its nodes, so if any node's rank fails
+        # mpiexec (--abort-on-failure, the default) stops the whole instance.
         if len(instance_nodes) > 1:
-            hostfile = tempfile.NamedTemporaryFile(
-                mode="w", suffix=".hosts",
-                prefix=f"aegis_hosts_i{j}_",
-                dir=shared_tmpdir, delete=False,
-            )
-            for n in instance_nodes:
-                hostfile.write(f"{n}\n")
-            hostfile.close()
-            tmp_files.append(hostfile.name)
             mpi_cmd = [
-                "mpiexec", "-ppn", "1",
-                "--hostfile", hostfile.name,
+                "mpiexec", "-n", str(len(instance_nodes)), "--ppn", "1",
+                "--hosts", ",".join(instance_nodes),
                 "-o", f"{log_dir}/%r/%h/out.%R",
                 script_file.name,
             ]

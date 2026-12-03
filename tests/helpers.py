@@ -31,7 +31,7 @@ def run_launch(config, nodes: list[str], tmp_path: Path, monkeypatch) -> dict:
 
     with patch.object(launcher, "_get_allocated_nodes", return_value=list(nodes)), \
          patch.object(launcher, "_popen_with_retry", side_effect=fake_popen), \
-         patch.object(launcher.subprocess, "Popen"), \
+         patch.object(launcher.subprocess, "Popen") as heartbeat, \
          patch.object(launcher, "_wait_for_instances",
                       side_effect=lambda endpoints, *a, **k: list(endpoints)):
         launcher.launch_instances(config)
@@ -39,6 +39,7 @@ def run_launch(config, nodes: list[str], tmp_path: Path, monkeypatch) -> dict:
     return {
         "launched": launched,
         "endpoints": Path(config.endpoints_file).read_text().splitlines(),
+        "heartbeat": list(heartbeat.call_args.args[0]),
     }
 
 
