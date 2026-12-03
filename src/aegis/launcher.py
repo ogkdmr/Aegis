@@ -413,7 +413,9 @@ def launch_instances(
             numa=model_cfg.numa,
             prewarm=model_cfg.prewarm,
             conda_env=config.conda_env,
+            frameworks_module=config.frameworks_module,
             apptainer_image=config.apptainer_image,
+            hf_hub_offline=bool(model_cfg.model_source),
             ze_affinity_mask=ze_affinity_mask,
             modelinfo_cache_script=str(
                 _project_root() / "tools" / "vllm_build_all_modelinfo_caches.py"

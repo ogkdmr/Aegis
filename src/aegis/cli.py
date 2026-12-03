@@ -423,7 +423,8 @@ def cmd_bench(args) -> None:
             rank_cmd = ["bash", "-c", " && ".join(parts)]
         else:
             env_export = f"export HF_TOKEN={shlex.quote(hf_token)}" if hf_token else ""
-            parts = [p for p in ["module load frameworks", env_export, "export HF_HUB_OFFLINE=1", cmd_str] if p]
+            module = f"module load {shlex.quote(args.frameworks_module or 'frameworks')}"
+            parts = [p for p in [module, env_export, "export HF_HUB_OFFLINE=1", cmd_str] if p]
             rank_cmd = ["bash", "-l", "-c", " && ".join(parts)]
         env_flags = ["-env", "HF_TOKEN", hf_token] if hf_token else []
         mpi_cmd.extend([
@@ -628,6 +629,10 @@ def main(argv: list[str] | None = None) -> None:
     bench_parser.add_argument(
         "--apptainer-image", type=str, default=None, dest="apptainer_image",
         help="Path to staged Apptainer image (e.g. /tmp/vllm.sif)",
+    )
+    bench_parser.add_argument(
+        "--frameworks-module", type=str, default=None, dest="frameworks_module",
+        help="Module providing vLLM for the benchmark clients (default: frameworks)",
     )
     _add_registry_args(bench_parser)
     bench_parser.add_argument(

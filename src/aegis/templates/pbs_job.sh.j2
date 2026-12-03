@@ -55,7 +55,8 @@ bench_args=(
 {% if config.apptainer_image %}
     --apptainer-image /tmp/{{ config.apptainer_image.split('/')[-1] }}
 {% endif %}
-)
+{% if config.frameworks_module %}    --frameworks-module {{ config.frameworks_module }}
+{% endif %})
 aegis bench "${bench_args[@]}"
 echo "Benchmark complete. Exiting."
 {% else %}

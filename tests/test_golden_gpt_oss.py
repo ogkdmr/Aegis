@@ -14,13 +14,36 @@ from tests.helpers import GOLDEN_DIR, REPO_ROOT, fake_nodes, run_launch
 
 RUN_DIR = "/home/user/local_runs/20260101_000000"
 
+# Deliberate changes to main's output, as (old, new) text substitutions.
+INTENDED = {
+    "instance": [
+        # ExaForge #14: no hard-coded /opt/aurora/<version> path (it dangled
+        # once the 25.190.0 stack was removed); use the loaded oneAPI's.
+        (
+            'export OCL_ICD_SO="/opt/aurora/25.190.0/oneapi/2025.2/lib/libintelocl.so"\n'
+            'export OCL_ICD_FILENAMES="/opt/aurora/25.190.0/oneapi/2025.2/lib/libintelocl.so"\n',
+            "# CPU OpenCL runtime of the loaded oneAPI (no hard-coded stack version).\n"
+            'if [ -n "${CMPLR_ROOT:-}" ]; then\n'
+            '    export OCL_ICD_SO="${CMPLR_ROOT}/lib/libintelocl.so"\n'
+            '    export OCL_ICD_FILENAMES="${CMPLR_ROOT}/lib/libintelocl.so"\n'
+            "fi\n",
+        ),
+    ],
+    "pbs": [],
+}
+
 
 def _gpt_oss() -> AegisConfig:
     return load_config(REPO_ROOT / "configs" / "single_model.yaml")
 
 
-def _golden(name: str) -> str:
-    return (GOLDEN_DIR / name).read_text()
+def _golden(name: str, kind: str = "") -> str:
+    """main's render with the INTENDED changes for this kind of file applied."""
+    text = (GOLDEN_DIR / name).read_text()
+    for old, new in INTENDED.get(kind, []):
+        if old in text:
+            text = text.replace(old, new)
+    return text
 
 
 def _mask(script: str):
@@ -33,7 +56,7 @@ def _port(script: str) -> int:
 
 
 def test_pbs_script_unchanged():
-    assert generate_pbs_script(_gpt_oss(), run_dir=RUN_DIR) == _golden("gpt_oss_pbs_job.sh")
+    assert generate_pbs_script(_gpt_oss(), run_dir=RUN_DIR) == _golden("gpt_oss_pbs_job.sh", "pbs")
 
 
 def test_embedded_config_yaml_unchanged():
@@ -43,14 +66,14 @@ def test_embedded_config_yaml_unchanged():
 def test_conda_instance_scripts_unchanged(tmp_path, monkeypatch):
     res = run_launch(_gpt_oss(), fake_nodes(1), tmp_path, monkeypatch)
     scripts = [l["script"] for l in res["launched"]]
-    assert scripts == [_golden("gpt_oss_instance_0.sh"), _golden("gpt_oss_instance_1.sh")]
+    assert scripts == [_golden("gpt_oss_instance_0.sh", "instance"), _golden("gpt_oss_instance_1.sh", "instance")]
 
 
 def test_frameworks_instance_script_unchanged(tmp_path, monkeypatch):
     cfg = _gpt_oss()
     cfg.conda_env = None
     res = run_launch(cfg, fake_nodes(1), tmp_path, monkeypatch)
-    assert res["launched"][1]["script"] == _golden("gpt_oss_frameworks_instance_1.sh")
+    assert res["launched"][1]["script"] == _golden("gpt_oss_frameworks_instance_1.sh", "instance")
 
 
 def test_single_node_mpiexec_command_shape(tmp_path, monkeypatch):

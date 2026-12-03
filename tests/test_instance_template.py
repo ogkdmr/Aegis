@@ -9,6 +9,7 @@ from aegis.config import AegisConfig, ModelConfig
 
 from tests.helpers import fake_nodes, run_launch, run_with_stubs
 
+MODULE = "frameworks/2026.1.0"
 GRAPHS = '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}'
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 
@@ -36,11 +37,11 @@ def _launch(model: ModelConfig, tmp_path, monkeypatch, **config):
 
 
 def test_ergo_flags_env_and_mask(tmp_path, monkeypatch):
-    (inst,) = _launch(_ergo(), tmp_path, monkeypatch)
+    (inst,) = _launch(_ergo(), tmp_path, monkeypatch, frameworks_module=MODULE)
     script = inst["script"]
     assert "--pipeline-parallel-size 3 \\" in script
     assert "--tensor-parallel-size 4 \\" in script
-    assert 'export ZE_AFFINITY_MASK="0,1,2,3,4,5,6,7,8,9,10,11"' not in script  # legacy mode has no mask
+    assert 'export ZE_AFFINITY_MASK="0,1,2,3,4,5,6,7,8,9,10,11"' in script
     for absent in ("--enforce-eager", "--dtype", "--trust-remote-code", "numactl", "load_harmony_encoding"):
         assert absent not in script
     assert "export PYTHONPATH=/home/user/ergo/plugin\n" in script
@@ -109,3 +110,49 @@ def test_ergo_vllm_argv(tmp_path, monkeypatch):
     assert "--enforce-eager" not in argv
     assert run["env"]["PYTHONPATH"] == "/home/user/ergo/plugin"
     assert run["env"]["VLLM_XPU_ENABLE_XPU_GRAPH"] == "1"
+
+
+def test_frameworks_module_mode(tmp_path, monkeypatch):
+    m = ModelConfig(model="openai/gpt-oss-120b", instances=2, tensor_parallel_size=4,
+                    model_source="/flare/hub/models--openai--gpt-oss-120b")
+    launched = _launch(m, tmp_path, monkeypatch, frameworks_module=MODULE)
+    script = launched[1]["script"]
+    assert f"module load {MODULE} || {{" in script
+    assert "\nmodule load frameworks\n" not in script and "torchrun" not in script
+    assert "conda_env" not in script
+    assert 'export ZE_AFFINITY_MASK="4,5,6,7"' in script
+    for line in ("export ZE_FLAT_DEVICE_HIERARCHY=FLAT", "unset ONEAPI_DEVICE_SELECTOR",
+                 "export CCL_PROCESS_LAUNCHER=None", "export VLLM_WORKER_MULTIPROC_METHOD=spawn",
+                 'export VLLM_CACHE_ROOT="/tmp/vllm_cache_8001"', "export HF_HUB_OFFLINE=1",
+                 "load_harmony_encoding"):
+        assert line in script
+    # The module must be loaded before Aegis overrides its CCL_PROCESS_LAUNCHER=pmix.
+    assert script.index(f"module load {MODULE}") < script.index("export CCL_PROCESS_LAUNCHER=None")
+
+
+def test_module_mode_stays_online_without_local_weights(tmp_path, monkeypatch):
+    (inst,) = _launch(ModelConfig(model="m"), tmp_path, monkeypatch, frameworks_module=MODULE)
+    assert "HF_HUB_OFFLINE" not in inst["script"]
+
+
+@pytest.mark.parametrize("mode", [
+    {"conda_env": "/x/env.tar.gz"}, {"frameworks_module": MODULE},
+    {"apptainer_image": "/x/vllm.sif"}, {},
+])
+def test_no_hard_coded_stack_paths(tmp_path, monkeypatch, mode):
+    (inst,) = _launch(ModelConfig(model="m", tensor_parallel_size=4), tmp_path, monkeypatch, **mode)
+    assert "/opt/aurora" not in inst["script"]
+
+
+def test_module_mode_stages_no_env():
+    from aegis.launcher import stage_conda_env
+    from unittest.mock import patch
+    with patch("aegis.launcher.subprocess.run") as run:
+        assert stage_conda_env(AegisConfig(frameworks_module=MODULE)) is None
+    run.assert_not_called()
+
+
+def test_bench_uses_the_pinned_module():
+    from aegis.scheduler import generate_pbs_script
+    cfg = AegisConfig(account="A", bench=True, frameworks_module=MODULE, models=[ModelConfig(model="m")])
+    assert f"    --frameworks-module {MODULE}\n)" in generate_pbs_script(cfg, run_dir="/run")
