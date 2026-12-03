@@ -415,9 +415,9 @@ def preflight_env(config: AegisConfig) -> None:
 
     Renders preflight.sh.j2 (the instance script's environment followed by
     the checks) and runs it with mpiexec on the first node: it records the
-    module list and /opt/aurora contents, imports torch, vLLM and vLLM's
-    plugins, and counts the XPU tiles. Script and log stay in the run
-    directory. Exits with the log's tail when a check fails.
+    module list and /opt/aurora contents, imports torch and vLLM, registers
+    vLLM's plugins as vLLM does, and counts the XPU tiles. Script and log
+    stay in the run directory. Exits with the log's tail when a check fails.
     """
     node = _get_allocated_nodes()[0]
     run_dir = Path(config.endpoints_file).resolve().parent

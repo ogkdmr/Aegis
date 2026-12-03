@@ -1,6 +1,7 @@
 {#- One-node check of an instance's environment (same setup as instance.sh.j2):
-    record the software stack, then import torch, vLLM and vLLM's plugins and
-    count the XPU tiles. Exits non-zero, with the reason, if anything fails. -#}
+    record the software stack, import torch and vLLM, load and register vLLM's
+    general plugins as vLLM does at startup, and count the XPU tiles. Exits
+    non-zero, with the reason, if anything fails. -#}
 {% extends "instance.sh.j2" %}
 {% block command %}echo "== host $(hostname), $(date -u +%FT%TZ)"
 echo "== /opt/aurora"
@@ -21,8 +22,8 @@ print(f"python {sys.version.split()[0]}  torch {torch.__version__}  vllm {vllm._
 allowed = os.environ.get("VLLM_PLUGINS")
 for plugin in entry_points(group="vllm.general_plugins"):
     if allowed is None or plugin.name in allowed.split(","):
-        plugin.load()
-        print(f"vLLM plugin {plugin.name} ({plugin.value}) imports")
+        plugin.load()()
+        print(f"vLLM plugin {plugin.name} ({plugin.value}) registered")
 if tiles < {{ preflight_tiles }}:
     sys.exit(f"Preflight failed: {tiles} XPU tiles visible, the instances need {{ preflight_tiles }}")
 AEGIS_PREFLIGHT_EOF
