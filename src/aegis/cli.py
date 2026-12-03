@@ -162,8 +162,9 @@ def cmd_submit(args) -> None:
         print(script)
         return
 
-    # Forward HF_TOKEN from the environment to the PBS job if not in config
-    hf_token = None if config.hf_token else os.environ.get("HF_TOKEN")
+    # The token (from config or $HF_TOKEN) reaches the job only through its
+    # environment (qsub -v HF_TOKEN); it is never written into generated files.
+    hf_token = _resolve_hf_token(config)
 
     ssh = None
     if args.remote:

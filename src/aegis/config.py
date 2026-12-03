@@ -153,14 +153,15 @@ def merge_cli_args(config: AegisConfig, args) -> AegisConfig:
 
 
 def config_to_yaml(config: AegisConfig) -> str:
-    """Serialize an AegisConfig to YAML for embedding in PBS scripts."""
+    """Serialize an AegisConfig to YAML for embedding in PBS scripts.
+
+    hf_token is never written: the job receives it as $HF_TOKEN (qsub -v).
+    """
     data: dict = {}
 
     # Global settings (non-model fields)
     data["port_start"] = config.port_start
     data["hf_home"] = config.hf_home
-    if config.hf_token:
-        data["hf_token"] = config.hf_token
     data["walltime"] = config.walltime
     if config.queue:
         data["queue"] = config.queue

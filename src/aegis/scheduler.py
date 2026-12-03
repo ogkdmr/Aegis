@@ -1,5 +1,6 @@
 """PBS job generation and submission."""
 
+import os
 import shlex
 import subprocess
 import sys
@@ -70,8 +71,11 @@ def submit_job(
         script_path = f.name
 
     qsub_cmd = ["qsub", "-o", f"{out_dir}/"]
+    env = None
     if hf_token:
+        # Pass the value through qsub's environment, not its command line.
         qsub_cmd += ["-v", "HF_TOKEN"]
+        env = {**os.environ, "HF_TOKEN": hf_token}
     qsub_cmd.append(script_path)
 
     print(f"Submitting PBS script: {script_path}", file=sys.stderr)
@@ -80,6 +84,7 @@ def submit_job(
         qsub_cmd,
         capture_output=True,
         text=True,
+        env=env,
     )
     if result.returncode != 0:
         print(f"qsub failed:\n{result.stderr}", file=sys.stderr)
