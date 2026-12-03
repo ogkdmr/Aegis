@@ -10,10 +10,11 @@ Read this before working on the `ergo-support` branch, and append to it after. E
 - #17: per-model env and serve flags, startup timeout, numa, prewarm;
 - #18: broadcast-stage and serve a 626 GB checkpoint.
 
-**Where.** Branch `ergo-support` of `ogkdmr/Aegis` in the worktree `~/wt/aegis-ergo` (based on main `3ee0bd2`), with a draft PR to `main`. Do not modify `~/phd/Aegis`: ExaForge's env imports it as an editable install.
+**Where.** Branch `ergo-support` of `ogkdmr/Aegis` in the worktree `~/wt/aegis-ergo` (based on main `3ee0bd2`). Draft PR: https://github.com/ogkdmr/Aegis/pull/7. Do not modify `~/phd/Aegis`: ExaForge's env imports it as an editable install.
 
 **State.**
-- Implemented and unit-tested (`pytest`: 154 passed, all green). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
+- Implemented and unit-tested (`pytest`: 165 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
+- An independent review found eight problems, all fixed (see the last entry).
 - Defaults reproduce main's rendered scripts byte for byte (`tests/golden/`). There are two intended exceptions:
   - the conda-mode `OCL_ICD_*` path now comes from `$CMPLR_ROOT`;
   - the PBS script now has `aegis launch ... || exit 1`.
@@ -70,7 +71,7 @@ Read this before working on the `ergo-support` branch, and append to it after. E
 4. Co-located instances wrote one log file (`%r/%h/out.%R` is the same for every `-n 1` launch on a node), and the logs were lost at job end. Instance scripts were deleted after the wait.
 5. `startup_timeout` and `registry_port` were dropped by `config_to_yaml`, so `aegis submit` always used 600 s and 8471.
 6. `extra_vllm_args` were rendered unquoted: a JSON `--compilation-config` would be brace-expanded by bash.
-7. **Not fixed (defaults must not change):** the legacy mode (neither `conda_env` nor `frameworks_module`) never exports `ZE_AFFINITY_MASK`, so packed instances all use tiles 0-3. Use `frameworks_module`.
+7. **Not fixed (defaults must not change):** the legacy mode (neither `conda_env` nor `frameworks_module`) and the apptainer mode never export `ZE_AFFINITY_MASK`, so packed instances all use tiles 0-3. Use `frameworks_module`.
 8. **Not fixed (stale doc):** `docs/platforms/aurora.md` says Aegis runs `tools/vllm_build_all_modelinfo_caches.py` on every node. The template receives the path but never runs it.
 
 ## 2026-12-03: implementation
@@ -118,3 +119,32 @@ Docs come last.
 - The first end-to-end staging run put every shard in the primary dir, because both test dirs were on one filesystem. That is correct (splitting within one mount buys nothing), but it left the split untested. I reran with the real `/dev/shm` as the second dir.
 - Two of my tests were wrong: one expected no RAM check for a half-tmpfs layout, and one patched a function to call `__wrapped__`. Fixing them exposed a dangling "or" in the capacity hint, which is now composed per failure.
 - A cleanup `rm` with a glob was refused by a safety check. I used literal paths instead.
+
+## 2026-12-03: independent review, fixes
+
+A reviewer subagent read `3ee0bd2..0f92765` cold. It rendered 384 flag combinations with stubbed commands, and ran a real bcast as a one-rank MPI job. It confirmed:
+- the templates, golden renders, vLLM 0.26.1 flag semantics, PALS options and staging layout;
+- the `hf_token` flow.
+
+It found eight problems; all fixed in `f97f59a`, with tests:
+1. **`extra_vllm_args` regression.** Unquoted YAML numbers crashed `shlex.quote` (4096, 0.9) or rendered `0` as `''`. Main rendered both fine.
+   - Items are now `str()`-ed.
+   - Option items with spaces (`"--max-model-len 4096"`) are split shell-style again, as main's unquoted rendering did.
+   - The golden tests could not catch this: the example config quotes its numbers.
+2. **Capacity double count.** A `no_root_write` copy (e.g. a download into `{hf_home}/hub`) was counted against the first node's free space and MemAvailable, which already include it. It now counts 0.
+3. **Symlinked `model_source`.** It was staged as just the link (dangling on the nodes) and sized as 0 bytes. It is now copied through the link with `--files-from` (`tar -C` follows links) and sized by its target. Verified with the real bcast.
+4. **Apptainer sandbox dirs** were rejected by an `is_file()` check.
+5. **Top-level model settings next to a `models:` list** were ignored silently; now reported.
+6. **A plain checkpoint downloaded into its own staging target** was re-extracted over itself on the first node. It now skips the root write.
+7. **`|| exit 1` made any late exception fatal**, e.g. two runs racing on the `local_runs/` latest links, which would end a healthy job. That update is now best-effort.
+8. **Dirs without `config.json`** (Mistral format, GGUF) were a hard error. They are staged and served as on main again (`checkpoint_format` returns `"other"`).
+
+**Lesson.** Golden tests prove that today's example renders identically. They don't cover other plausible inputs for the same fields (numbers, multi-word items, symlinks). Check new code paths against variants of old inputs, not just the example.
+
+## Validation still to run (no GPU job has run this branch yet)
+
+Exact commands and expected results are in the PR description (https://github.com/ogkdmr/Aegis/pull/7). In short, one debug job at a time from a login node, using an env whose `aegis` is this branch (`conda create -n aegis-ergo python=3.12 pip`, then `pip install -e ~/wt/aegis-ergo`):
+1. `configs/ergo.yaml`: Ergo on 1 node. Expect the staging plan (312/314 GB on `/tmp` and `/dev/shm`), preflight passed with 12 tiles, `1/1 instance(s) are healthy` within 1800 s, and tool-call smoke PASS.
+2. `configs/gpt_oss_module.yaml`: 3 x TP=4 gpt-oss-120b on 1 node. Expect 3/3 healthy on ports 8000–8002, masks 0-3, 4-7 and 8-11.
+3. `configs/single_model.yaml` with the old conda pack: expect the preflight to fail within minutes on the torch import (MKL), and the job to end.
+4. Optional: `configs/ergo_2node.yaml`, TP=4 x PP=6 over 2 nodes. Expect one endpoint on node 0, and node 1 logging the headless executor.
