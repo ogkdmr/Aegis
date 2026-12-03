@@ -4,12 +4,12 @@ Aegis broadcasts weights once from the parallel filesystem to node-local
 dirs with tools/bcast.c. This module plans that layout and checks node
 capacity before anything is copied; launcher.py runs the broadcasts.
 
-A model_source is either a Hugging Face cache tree (models--<org>--<name>
-with snapshots/), staged into {hf_home}/hub and served by model name, or a
-plain checkpoint directory (config.json at the top), staged to
-{stage_dirs[0]}/<basename> and served by path. With several stage_dirs the
-weight shards of a plain checkpoint are spread over them and symlinked
-into the first, so vLLM still sees one directory.
+A model_source that is a plain checkpoint directory (config.json at the
+top) is staged to {stage_dirs[0]}/<basename> and served by path. With
+several stage_dirs its weight shards are spread over them and symlinked
+into the first, so vLLM still sees one directory. Anything else (a Hugging
+Face cache tree, models--<org>--<name> with snapshots/, or e.g. a GGUF
+file) is staged into {hf_home}/hub as before and served by model name.
 """
 
 import os
@@ -33,7 +33,9 @@ class StagingError(Exception):
 
 
 def checkpoint_format(path: str | Path) -> str:
-    """Return "plain" for a checkpoint directory, "hf_cache" for an HF cache tree.
+    """Classify a model_source: "plain" (a checkpoint directory with
+    config.json), "hf_cache" (an HF cache tree with snapshots/), or "other"
+    (staged and served like an HF cache tree, as before).
 
     A path that does not exist yet is classified by name: HF cache trees are
     named models--<org>--<name>.
@@ -50,10 +52,7 @@ def checkpoint_format(path: str | Path) -> str:
         return "plain"
     if (p / "snapshots").is_dir():
         return "hf_cache"
-    raise StagingError(
-        f"model_source {p} is neither a checkpoint directory (no config.json) "
-        "nor a Hugging Face cache tree (no snapshots/)"
-    )
+    return "other"
 
 
 def served_path(m: ModelConfig, stage_dirs: list[str]) -> Optional[str]:
@@ -93,8 +92,9 @@ class StagePlan:
 
 
 def tree_bytes(path: str | Path) -> int:
-    """Bytes tar sends for path: regular files only, symlinks not followed."""
-    st = os.lstat(path)
+    """Bytes tar sends for path: regular files only. A symlink at path itself
+    is followed; symlinks inside it are not."""
+    st = os.stat(path)
     if not stat.S_ISDIR(st.st_mode):
         return st.st_size if stat.S_ISREG(st.st_mode) else 0
     total = 0
@@ -144,6 +144,18 @@ def _same_path(a: str | Path, b: str | Path) -> bool:
     return os.path.realpath(a) == os.path.realpath(b)
 
 
+def _whole_copy(source: Path, target: str) -> Copy:
+    """Copy all of source into target.
+
+    A symlinked source is copied by listing its entries: tar would archive
+    the link itself, while `tar -C <link>` follows it. When the first node
+    already holds target (e.g. a download into it), that node is skipped.
+    """
+    entries = sorted(os.listdir(source)) if source.is_symlink() and source.is_dir() else None
+    return Copy(source, target, tree_bytes(source), entries=entries,
+                no_root_write=_same_path(source, target))
+
+
 def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -> StagePlan:
     """Decide what every node receives and where.
 
@@ -166,7 +178,7 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
     # The env is staged first, into /tmp (the instance script expects it there).
     for name, env_file in (("conda_env", config.conda_env), ("apptainer_image", config.apptainer_image)):
         if env_file:
-            if not Path(env_file).is_file():
+            if not Path(env_file).exists():
                 raise StagingError(f"{name} {env_file} does not exist")
             account("/tmp", tree_bytes(env_file))
 
@@ -180,8 +192,8 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
         source = Path(m.model_source)
         if not source.exists():
             raise StagingError(f"{m.model}: model_source {source} does not exist")
-        hf_cache = checkpoint_format(source) == "hf_cache"
-        target = f"{config.hf_home}/hub/{source.name}" if hf_cache else f"{stage_dirs[0]}/{source.name}"
+        plain = checkpoint_format(source) == "plain"
+        target = f"{stage_dirs[0]}/{source.name}" if plain else f"{config.hf_home}/hub/{source.name}"
         if target in staged:
             if _same_path(staged[target], source):
                 continue  # another model entry serves the same weights
@@ -190,33 +202,31 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
                 "rename one of the directories"
             )
         staged[target] = source
-        if hf_cache:
-            copy = Copy(source, target, tree_bytes(source), no_root_write=_same_path(source, target))
+        if not plain or len(stage_dirs) == 1:
+            copy = _whole_copy(source, target)
             plan.copies.append(copy)
-            account(target, copy.nbytes)
+            # The first node, where this check runs, already holds a no_root_write copy.
+            account(target, 0 if copy.no_root_write else copy.nbytes)
             continue
 
         primary = target
-        if len(stage_dirs) == 1:
-            copy = Copy(source, primary, tree_bytes(source))
-            plan.copies.append(copy)
-            account(primary, copy.nbytes)
-            continue
 
         sizes = {e.name: tree_bytes(e) for e in source.iterdir()}
         shards = [n for n in sizes if n.endswith(SHARD_SUFFIX) and (source / n).is_file()
                   and not (source / n).is_symlink()]
+        in_place = _same_path(source, primary)  # e.g. downloaded into the primary dir
         placed = {d: [] for d in stage_dirs}
         placed[stage_dirs[0]] = [n for n in sizes if n not in shards]
-        account(primary, sum(sizes[n] for n in placed[stage_dirs[0]]))
+        account(primary, 0 if in_place else sum(sizes[n] for n in placed[stage_dirs[0]]))
         for name in sorted(shards, key=lambda n: (-sizes[n], n)):
             d = max(stage_dirs, key=lambda d: free_left[mount_of(d, mounts)])
             placed[d].append(name)
-            account(f"{d}/{source.name}", sizes[name])
+            account(f"{d}/{source.name}", 0 if in_place and d == stage_dirs[0] else sizes[name])
         for d, names in placed.items():
             if names:
-                plan.copies.append(Copy(source, f"{d}/{source.name}",
-                                        sum(sizes[n] for n in names), entries=sorted(names)))
+                plan.copies.append(Copy(source, f"{d}/{source.name}", sum(sizes[n] for n in names),
+                                        entries=sorted(names),
+                                        no_root_write=in_place and d == stage_dirs[0]))
         links = {n: f"{d}/{source.name}/{n}" for d in stage_dirs[1:] for n in sorted(placed[d])}
         if links:
             plan.links[primary] = links

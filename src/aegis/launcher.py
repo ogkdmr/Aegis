@@ -383,6 +383,22 @@ def plan_instances(config: AegisConfig, nodes: list[str]) -> list[Instance]:
     return plan
 
 
+def _vllm_args(items: list) -> list[str]:
+    """extra_vllm_args as shell-quoted words for the instance script.
+
+    Each item is one argument (numbers are converted), so a JSON value stays
+    whole. An option item that contains spaces (e.g. "--max-model-len 4096")
+    is split shell-style, as the template's unquoted rendering used to do.
+    """
+    words = []
+    for item in map(str, items):
+        if item.startswith("-") and any(c.isspace() for c in item):
+            words.extend(shlex.split(item))
+        else:
+            words.append(item)
+    return [shlex.quote(w) for w in words]
+
+
 def _model_template_vars(config: AegisConfig, m: ModelConfig) -> dict:
     """Template variables a model's instance and preflight scripts share."""
     return dict(
@@ -390,7 +406,7 @@ def _model_template_vars(config: AegisConfig, m: ModelConfig) -> dict:
         tensor_parallel_size=m.tensor_parallel_size,
         pipeline_parallel_size=m.pipeline_parallel_size,
         hf_home=config.hf_home,
-        extra_vllm_args=[shlex.quote(a) for a in m.extra_vllm_args],
+        extra_vllm_args=_vllm_args(m.extra_vllm_args),
         env={k: shlex.quote(v) for k, v in m.env.items()},
         dtype=m.dtype,
         enforce_eager=m.enforce_eager,
@@ -615,14 +631,19 @@ def launch_instances(
     # Update the 'latest' symlinks in the parent local_runs/ directory so that
     # configs pointing to local_runs/aegis_endpoints.txt always resolve to the
     # most recently completed run without needing any path changes.
+    # A failure here must not end the job (its instances are healthy), e.g.
+    # when two runs in one local_runs/ update the links at the same moment.
     _run_dir = endpoints_file.parent
     _local_runs = _run_dir.parent
     if _local_runs.name == "local_runs":
         for _fname in ("aegis_endpoints.txt", "aegis_registry_url.txt"):
             if (_run_dir / _fname).exists():
                 _link = _local_runs / _fname
-                _link.unlink(missing_ok=True)
-                _link.symlink_to(Path(_run_dir.name) / _fname)
+                try:
+                    _link.unlink(missing_ok=True)
+                    _link.symlink_to(Path(_run_dir.name) / _fname)
+                except OSError as exc:
+                    print(f"Warning: could not update {_link}: {exc}", file=sys.stderr)
 
     total_wait = time.monotonic() - t_wait_start
     total_staging = sum(staging_times.values()) if staging_times else 0.0

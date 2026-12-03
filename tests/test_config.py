@@ -229,3 +229,21 @@ def test_stage_dirs_are_normalized():
     c = AegisConfig(stage_dirs=["/tmp/", "/dev/shm"])
     validate_config(c)
     assert c.stage_dirs == ["/tmp", "/dev/shm"]
+
+
+@pytest.mark.parametrize("bad", [[True], [None], ["--x", ["y"]], "--max-model-len 4096"])
+def test_extra_vllm_args_must_be_strings_or_numbers(bad):
+    with pytest.raises(ValueError, match="extra_vllm_args"):
+        validate_config(AegisConfig(models=[ModelConfig(model="m", extra_vllm_args=bad)]))
+
+
+def test_top_level_model_keys_with_a_models_list_warn(tmp_path, capsys):
+    c = load_config(_write(tmp_path, """\
+        numa: none
+        env: {A: b}
+        models:
+          - model: m
+        """))
+    assert c.models[0].numa == "socket0"
+    err = capsys.readouterr().err
+    assert "ignoring top-level model setting(s)" in err and "env, numa" in err

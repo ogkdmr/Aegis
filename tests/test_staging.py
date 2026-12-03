@@ -86,10 +86,18 @@ def test_snapshot_dir_is_rejected(tmp_path):
         checkpoint_format(make_hf_cache(tmp_path) / "snapshots" / "abc")
 
 
-def test_unrecognized_dir_is_rejected(tmp_path):
-    (tmp_path / "empty").mkdir()
-    with pytest.raises(StagingError, match="neither"):
-        checkpoint_format(tmp_path / "empty")
+def test_other_sources_are_staged_as_before(tmp_path, node):
+    # e.g. a Mistral-format dir (params.json) or a GGUF file: main staged
+    # these into {hf_home}/hub and served them by the model name.
+    mistral = tmp_path / "Mistral-Large"
+    mistral.mkdir()
+    (mistral / "params.json").write_text("{}")
+    assert checkpoint_format(mistral) == "other"
+    m = ModelConfig(model=f"{node['tmp']}/hf_home/hub/Mistral-Large", model_source=str(mistral))
+    assert served_path(m, ["/tmp"]) is None and hub_cache(m) is None
+    cfg = AegisConfig(hf_home=f"{node['tmp']}/hf_home", models=[m])
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert (copy.target, copy.entries) == (f"{node['tmp']}/hf_home/hub/Mistral-Large", None)
 
 
 def test_served_path_and_hub_cache(tmp_path):
@@ -317,3 +325,50 @@ def test_missing_conda_env_is_a_clear_error(tmp_path, node):
     cfg = AegisConfig(conda_env=str(tmp_path / "gone.tar.gz"), models=[ModelConfig(model="m")])
     with pytest.raises(StagingError, match="conda_env .* does not exist"):
         plan_staging(cfg, node["mounts"])
+
+
+# -- review fixes ---------------------------------------------------------------
+
+def test_download_already_on_this_node_is_not_counted_twice(tmp_path, node):
+    # The first node already holds the download: its free space and
+    # MemAvailable already reflect it, so counting it again would fail a
+    # 350 GB model on a 600 GB tmpfs with 250 GB left.
+    hf_home = Path(node["tmp"]) / "hf_home"
+    tree = make_hf_cache(hf_home, name="models--org--big")
+    os.truncate(tree / "blobs" / "b1", 350 * GB)
+    cfg = AegisConfig(hf_home=str(hf_home), models=[ModelConfig(model="org/big", model_source=str(tree))])
+    node["used"][os.path.realpath(node["tmp"])] = TMPFS_FREE - 250 * GB
+    plan = plan_staging(cfg, node["mounts"])
+    (copy,) = plan.copies
+    assert copy.no_root_write and copy.nbytes == 350 * GB
+    check_capacity(plan, cfg, node["mounts"], node["meminfo"])  # does not raise
+
+
+def test_plain_download_into_the_primary_dir_skips_the_root_write(tmp_path, node):
+    ckpt = make_ergo(Path(node["tmp"]))  # node_tmp/models/Ergo
+    cfg = AegisConfig(stage_dirs=[str(ckpt.parent)], models=[ModelConfig(model="ergo", model_source=str(ckpt))])
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert copy.no_root_write and copy.target == str(ckpt)
+
+
+def test_symlinked_source_is_copied_through_the_link(tmp_path, node):
+    real = make_ergo(tmp_path / "v2")
+    link = tmp_path / "models" / "Ergo"
+    link.parent.mkdir()
+    link.symlink_to(real)
+    cfg = _ergo_config(link, [node["tmp"]])
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert copy.target == f"{node['tmp']}/Ergo"  # named after the link, as served_path is
+    assert copy.entries == sorted(os.listdir(real))  # bcast --files-from: tar -C follows the link
+    assert copy.nbytes == staging.tree_bytes(real) > 626 * GB
+    (args,) = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
+    assert args[0] == "--files-from" and args[2:] == [str(link), f"{node['tmp']}/Ergo"]
+
+
+def test_apptainer_sandbox_dir_is_accepted(tmp_path, node):
+    sandbox = tmp_path / "vllm.sandbox"
+    (sandbox / "bin").mkdir(parents=True)
+    (sandbox / "bin" / "vllm").write_bytes(b"x" * 100)
+    node["mounts"]["/tmp"] = "tmpfs"
+    cfg = AegisConfig(apptainer_image=str(sandbox), models=[ModelConfig(model="m")])
+    assert plan_staging(cfg, node["mounts"]).usage["/tmp"] == 100

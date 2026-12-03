@@ -207,3 +207,19 @@ def test_preflight_script_runs_and_feeds_the_check_to_python(tmp_path):
     assert run["returncode"] == 0, run["stderr"]
     fed = (tmp_path / "out" / "python.stdin").read_text()
     assert "import vllm" in fed and 'entry_points(group="vllm.general_plugins")' in fed
+
+
+def test_failing_latest_link_update_does_not_fail_a_healthy_launch(tmp_path, monkeypatch, capsys):
+    # Two runs in one local_runs/ can race on the 'latest' links; with
+    # `aegis launch ... || exit 1` an exception here would end a healthy job.
+    cfg = AegisConfig(models=[ModelConfig(model="m", tensor_parallel_size=12)])
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    cfg.endpoints_file = str(tmp_path / "local_runs" / "20260101_000000" / "aegis_endpoints.txt")
+    with patch.object(launcher, "_get_allocated_nodes", return_value=fake_nodes(1)), \
+         patch.object(launcher, "_popen_with_retry", return_value=_proc(None)), \
+         patch.object(launcher.subprocess, "Popen"), \
+         patch.object(launcher, "_wait_for_instances", return_value=[(NODE, 8000)]), \
+         patch.object(Path, "symlink_to", side_effect=FileExistsError("raced")):
+        launcher.launch_instances(cfg)
+    assert "could not update" in capsys.readouterr().err
+    assert (tmp_path / "local_runs" / "20260101_000000" / "aegis_endpoints.txt").read_text() == f"{NODE}:8000\n"

@@ -220,6 +220,12 @@ def validate_config(config: AegisConfig) -> None:
                 f"{name}: prewarm must be a list of {', '.join(PREWARM_STEPS)} (or []), "
                 f"got {m.prewarm!r}"
             )
+        if not isinstance(m.extra_vllm_args, list) or any(
+            isinstance(a, bool) or not isinstance(a, (str, int, float)) for a in m.extra_vllm_args
+        ):
+            raise ValueError(
+                f"{name}: extra_vllm_args must be a list of strings or numbers, got {m.extra_vllm_args!r}"
+            )
         if not isinstance(m.env, dict):
             raise ValueError(f"{name}: env must be a mapping of NAME: value, got {m.env!r}")
         for key, value in m.env.items():
@@ -251,6 +257,14 @@ def load_config(path: str | Path) -> AegisConfig:
     if not raw_models and data.get("model"):
         # Single-model config: the per-model settings live at the top level.
         raw_models = [{k: v for k, v in data.items() if k in model_keys}]
+    elif raw_models:
+        ignored = sorted(k for k in data if k in model_keys)
+        if ignored:
+            print(
+                f"Warning: ignoring top-level model setting(s) in {path} because it has a "
+                f"models list (set them per model): {', '.join(ignored)}",
+                file=sys.stderr,
+            )
 
     unknown = sorted(set(data) - global_keys - model_keys)
     if unknown:

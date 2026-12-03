@@ -156,3 +156,16 @@ def test_bench_uses_the_pinned_module():
     from aegis.scheduler import generate_pbs_script
     cfg = AegisConfig(account="A", bench=True, frameworks_module=MODULE, models=[ModelConfig(model="m")])
     assert f"    --frameworks-module {MODULE}\n)" in generate_pbs_script(cfg, run_dir="/run")
+
+
+@needs_bash
+def test_extra_args_numbers_and_spaced_options(tmp_path, monkeypatch):
+    # Unquoted YAML numbers, and "--flag value" items, rendered fine on main.
+    m = ModelConfig(model="m", tensor_parallel_size=4, extra_vllm_args=[
+        "--max-model-len", 4096, "--seed", 0, "--gpu-memory-utilization", 0.9,
+        "--max-num-seqs 64", "--compilation-config", GRAPHS])
+    (inst,) = _launch(m, tmp_path / "launch", monkeypatch)
+    argv = run_with_stubs(inst["script"], tmp_path)["argv"]
+    tail = argv[argv.index("--max-model-len"):]
+    assert tail == ["--max-model-len", "4096", "--seed", "0", "--gpu-memory-utilization", "0.9",
+                    "--max-num-seqs", "64", "--compilation-config", GRAPHS]

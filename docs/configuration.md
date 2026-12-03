@@ -75,10 +75,10 @@ These fields can appear at the top level (single-model mode) or within entries i
 | `instances` | `int` | `1` | Number of vLLM instances to launch for this model. |
 | `tensor_parallel_size` | `int` | `1` | Tensor-parallel size (`--tensor-parallel-size`). |
 | `pipeline_parallel_size` | `int` | `1` | Pipeline-parallel size (`--pipeline-parallel-size`). An instance uses `tensor_parallel_size x pipeline_parallel_size` tiles. |
-| `model_source` | `str` | `None` | Weights to stage: a Hugging Face cache tree (`models--<org>--<name>`) or a plain checkpoint directory (`config.json` at the top, e.g. from `hf download --local-dir`). The format is detected. |
+| `model_source` | `str` | `None` | Weights to stage: a plain checkpoint directory (`config.json` at the top, e.g. from `hf download --local-dir`), a Hugging Face cache tree (`models--<org>--<name>`), or anything else vLLM can load. The format is detected; a symlinked `model_source` is followed. |
 | `download_weights` | `bool` | `false` | Download model weights from HuggingFace Hub before staging. |
 | `stage_weights` | `bool` | `true` | Broadcast `model_source` to the nodes. `false` serves it in place: a plain directory by its path, a cache tree through `HF_HUB_CACHE`. |
-| `extra_vllm_args` | `list[str]` | `[]` | Additional arguments passed to `vllm serve`, one argument per item. Each is shell-quoted, so JSON values (e.g. `--compilation-config`) work. |
+| `extra_vllm_args` | `list[str]` | `[]` | Additional arguments passed to `vllm serve`, one argument per item (numbers are fine). Items are shell-quoted, so JSON values (e.g. `--compilation-config`) work; an option item with spaces, such as `"--max-model-len 4096"`, is still split into two arguments as before. |
 | `env` | `map` | `{}` | Environment variables exported right before `vllm serve`, after Aegis's own exports (so they can override them). Values are passed verbatim (single-quoted; no shell expansion). Quote booleans: `"1"`, not `true`. |
 | `enforce_eager` | `bool` | `true` | Pass `--enforce-eager`. Set `false` to allow graph capture (e.g. XPU decode graphs). |
 | `dtype` | `str` | `bfloat16` | `--dtype` value; `null` omits the flag (vLLM then uses the checkpoint's dtype). |
@@ -110,8 +110,8 @@ models:
 
 `aegis launch` broadcasts each model's `model_source` once from the parallel filesystem to every node (`tools/bcast.c`), unless `stage_weights: false`:
 
-- A **Hugging Face cache tree** (`models--<org>--<name>/` with `snapshots/`) is staged to `{hf_home}/hub/` and served by model name, as before.
 - A **plain checkpoint directory** (`config.json` at the top) is staged to `{stage_dirs[0]}/<basename>` and served with `vllm serve {stage_dirs[0]}/<basename> --served-model-name <model>`.
+- A **Hugging Face cache tree** (`models--<org>--<name>/` with `snapshots/`) is staged to `{hf_home}/hub/` and served by model name, as before. So is anything else, such as a Mistral-format directory or a GGUF file (set `model` to what vLLM should load).
 
 With more than one entry in `stage_dirs`, the `*.safetensors` shards of a plain checkpoint are spread over them: largest first, each to the directory whose filesystem has the most free space left. Everything else (configs, tokenizer, safetensors index) stays in the first directory, which also gets a symlink to every shard placed elsewhere, so vLLM sees one directory. Each file is still read from Lustre once.
 
