@@ -164,8 +164,10 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
         return mount
 
     # The env is staged first, into /tmp (the instance script expects it there).
-    for env_file in (config.conda_env, config.apptainer_image):
+    for name, env_file in (("conda_env", config.conda_env), ("apptainer_image", config.apptainer_image)):
         if env_file:
+            if not Path(env_file).is_file():
+                raise StagingError(f"{name} {env_file} does not exist")
             account("/tmp", tree_bytes(env_file))
 
     stage_dirs = config.stage_dirs

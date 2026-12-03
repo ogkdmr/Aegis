@@ -311,3 +311,9 @@ def test_unstaged_hf_cache_is_served_by_name_from_its_cache(tmp_path, monkeypatc
     assert f'export HF_HUB_CACHE="{tree.parent}"' in inst["script"]
     assert "vllm serve openai/gpt-oss-20b \\" in inst["script"]
     assert "--served-model-name" not in inst["script"]
+
+
+def test_missing_conda_env_is_a_clear_error(tmp_path, node):
+    cfg = AegisConfig(conda_env=str(tmp_path / "gone.tar.gz"), models=[ModelConfig(model="m")])
+    with pytest.raises(StagingError, match="conda_env .* does not exist"):
+        plan_staging(cfg, node["mounts"])
