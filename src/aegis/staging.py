@@ -1,0 +1,272 @@
+"""Where model weights are staged on each node, and whether they fit.
+
+Aegis broadcasts weights once from the parallel filesystem to node-local
+dirs with tools/bcast.c. This module plans that layout and checks node
+capacity before anything is copied; launcher.py runs the broadcasts.
+
+A model_source is either a Hugging Face cache tree (models--<org>--<name>
+with snapshots/), staged into {hf_home}/hub and served by model name, or a
+plain checkpoint directory (config.json at the top), staged to
+{stage_dirs[0]}/<basename> and served by path. With several stage_dirs the
+weight shards of a plain checkpoint are spread over them and symlinked
+into the first, so vLLM still sees one directory.
+"""
+
+import os
+import shutil
+import stat
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from .config import AegisConfig, ModelConfig
+
+GB = 10**9
+SHARD_SUFFIX = ".safetensors"
+RAM_FILESYSTEMS = ("tmpfs", "ramfs")
+MOUNTS_FILE = "/proc/self/mounts"
+MEMINFO_FILE = "/proc/meminfo"
+
+
+class StagingError(Exception):
+    """The weights cannot be staged as configured; the message says what to change."""
+
+
+def checkpoint_format(path: str | Path) -> str:
+    """Return "plain" for a checkpoint directory, "hf_cache" for an HF cache tree.
+
+    A path that does not exist yet is classified by name: HF cache trees are
+    named models--<org>--<name>.
+    """
+    p = Path(path)
+    if not p.exists():
+        return "hf_cache" if p.name.startswith("models--") else "plain"
+    if p.parent.name == "snapshots":
+        raise StagingError(
+            f"model_source {p} is a snapshot inside a Hugging Face cache; "
+            "use the models--<org>--<name> directory above it"
+        )
+    if (p / "config.json").is_file():
+        return "plain"
+    if (p / "snapshots").is_dir():
+        return "hf_cache"
+    raise StagingError(
+        f"model_source {p} is neither a checkpoint directory (no config.json) "
+        "nor a Hugging Face cache tree (no snapshots/)"
+    )
+
+
+def served_path(m: ModelConfig, stage_dirs: list[str]) -> Optional[str]:
+    """Directory vLLM serves for this model, or None to serve it by model name."""
+    if not m.model_source or checkpoint_format(m.model_source) != "plain":
+        return None
+    source = Path(m.model_source)
+    if not m.stage_weights:
+        return str(source)
+    return f"{stage_dirs[0]}/{source.name}"
+
+
+def hub_cache(m: ModelConfig) -> Optional[str]:
+    """HF hub cache to serve an unstaged HF cache tree from, or None."""
+    if m.model_source and not m.stage_weights and checkpoint_format(m.model_source) == "hf_cache":
+        return str(Path(m.model_source).parent)
+    return None
+
+
+@dataclass
+class Copy:
+    """One broadcast to every node: source, or its listed top-level entries, into target."""
+    source: Path
+    target: str                          # directory the data lands in on each node
+    nbytes: int
+    entries: Optional[list[str]] = None  # None copies the whole tree
+    no_root_write: bool = False          # the first node already holds target
+
+
+@dataclass
+class StagePlan:
+    copies: list[Copy] = field(default_factory=list)
+    # Symlinks to create on every node, per served dir: {dir: {name: shard path}}
+    links: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Bytes staged per mount point, including the conda env and apptainer image
+    usage: dict[str, int] = field(default_factory=dict)
+
+
+def tree_bytes(path: str | Path) -> int:
+    """Bytes tar sends for path: regular files only, symlinks not followed."""
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_size if stat.S_ISREG(st.st_mode) else 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            st = os.lstat(os.path.join(root, name))
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
+
+def read_mounts(mounts_file: str = MOUNTS_FILE) -> dict[str, str]:
+    """Mount point -> filesystem type (the last mount on a point wins)."""
+    mounts = {}
+    with open(mounts_file) as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 3:
+                mounts[parts[1].replace("\\040", " ")] = parts[2]
+    return mounts
+
+
+def mount_of(path: str | Path, mounts: dict[str, str]) -> str:
+    """Mount point holding path (or, if it does not exist yet, its nearest parent)."""
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    real = os.path.realpath(p)
+    best = "/"
+    for point in mounts:
+        inside = real == point or real.startswith(point.rstrip("/") + "/")
+        if inside and len(point) > len(best):
+            best = point
+    return best
+
+
+def mem_available(meminfo_file: str = MEMINFO_FILE) -> int:
+    """MemAvailable in bytes."""
+    with open(meminfo_file) as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    raise StagingError(f"MemAvailable not found in {meminfo_file}")
+
+
+def _same_path(a: str | Path, b: str | Path) -> bool:
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -> StagePlan:
+    """Decide what every node receives and where.
+
+    Weight shards of a plain checkpoint are placed largest first on the
+    stage dir whose filesystem has the most free space left; everything
+    else stays in the first (primary) stage dir.
+    """
+    mounts = read_mounts() if mounts is None else mounts
+    plan = StagePlan()
+    free_left: dict[str, int] = {}
+
+    def account(dest: str, nbytes: int) -> str:
+        mount = mount_of(dest, mounts)
+        if mount not in free_left:
+            free_left[mount] = shutil.disk_usage(mount).free
+        free_left[mount] -= nbytes
+        plan.usage[mount] = plan.usage.get(mount, 0) + nbytes
+        return mount
+
+    # The env is staged first, into /tmp (the instance script expects it there).
+    for env_file in (config.conda_env, config.apptainer_image):
+        if env_file:
+            account("/tmp", tree_bytes(env_file))
+
+    stage_dirs = config.stage_dirs
+    for d in stage_dirs:
+        account(d, 0)
+    staged: dict[str, Path] = {}  # target dir -> source staged there
+    for m in config.models:
+        if not m.model_source or not m.stage_weights:
+            continue
+        source = Path(m.model_source)
+        if not source.exists():
+            raise StagingError(f"{m.model}: model_source {source} does not exist")
+        hf_cache = checkpoint_format(source) == "hf_cache"
+        target = f"{config.hf_home}/hub/{source.name}" if hf_cache else f"{stage_dirs[0]}/{source.name}"
+        if target in staged:
+            if _same_path(staged[target], source):
+                continue  # another model entry serves the same weights
+            raise StagingError(
+                f"{staged[target]} and {source} would both be staged to {target}; "
+                "rename one of the directories"
+            )
+        staged[target] = source
+        if hf_cache:
+            copy = Copy(source, target, tree_bytes(source), no_root_write=_same_path(source, target))
+            plan.copies.append(copy)
+            account(target, copy.nbytes)
+            continue
+
+        primary = target
+        if len(stage_dirs) == 1:
+            copy = Copy(source, primary, tree_bytes(source))
+            plan.copies.append(copy)
+            account(primary, copy.nbytes)
+            continue
+
+        sizes = {e.name: tree_bytes(e) for e in source.iterdir()}
+        shards = [n for n in sizes if n.endswith(SHARD_SUFFIX) and (source / n).is_file()
+                  and not (source / n).is_symlink()]
+        placed = {d: [] for d in stage_dirs}
+        placed[stage_dirs[0]] = [n for n in sizes if n not in shards]
+        account(primary, sum(sizes[n] for n in placed[stage_dirs[0]]))
+        for name in sorted(shards, key=lambda n: (-sizes[n], n)):
+            d = max(stage_dirs, key=lambda d: free_left[mount_of(d, mounts)])
+            placed[d].append(name)
+            account(f"{d}/{source.name}", sizes[name])
+        for d, names in placed.items():
+            if names:
+                plan.copies.append(Copy(source, f"{d}/{source.name}",
+                                        sum(sizes[n] for n in names), entries=sorted(names)))
+        links = {n: f"{d}/{source.name}/{n}" for d in stage_dirs[1:] for n in sorted(placed[d])}
+        if links:
+            plan.links[primary] = links
+    return plan
+
+
+def check_capacity(
+    plan: StagePlan,
+    config: AegisConfig,
+    mounts: Optional[dict[str, str]] = None,
+    meminfo_file: str = MEMINFO_FILE,
+) -> list[str]:
+    """Fail fast if the plan does not fit; return a per-mount summary otherwise.
+
+    Each mount's free space (df) must hold what is staged on it. RAM-backed
+    mounts (tmpfs) also draw on the node's memory: what they hold together
+    must leave ram_headroom_gb of MemAvailable for vLLM and anything else
+    running on the node. Checked on this node; Aurora nodes are identical.
+    """
+    mounts = read_mounts() if mounts is None else mounts
+    summary, problems, hints = [], [], []
+    in_ram = 0
+    for mount, need in sorted(plan.usage.items()):
+        if not need:
+            continue
+        fstype = mounts.get(mount, "?")
+        free = shutil.disk_usage(mount).free
+        summary.append(f"{mount} ({fstype}): {need / GB:.1f} GB of {free / GB:.1f} GB free")
+        if need > free:
+            problems.append(f"{mount} ({fstype}) needs {need / GB:.1f} GB but has {free / GB:.1f} GB free")
+            if len(config.stage_dirs) == 1:
+                hints.append("spread the weights over more RAM-backed dirs, e.g. stage_dirs: [/tmp, /dev/shm]")
+        if fstype in RAM_FILESYSTEMS:
+            in_ram += need
+    if in_ram:
+        avail = mem_available(meminfo_file)
+        left = avail - in_ram
+        summary.append(
+            f"RAM: {in_ram / GB:.1f} GB staged in memory leaves {left / GB:.1f} GB "
+            f"of {avail / GB:.1f} GB MemAvailable (ram_headroom_gb: {config.ram_headroom_gb:g})"
+        )
+        if left < config.ram_headroom_gb * GB:
+            problems.append(
+                f"staging {in_ram / GB:.1f} GB into RAM-backed dirs would leave {left / GB:.1f} GB "
+                f"of the node's {avail / GB:.1f} GB MemAvailable, below ram_headroom_gb "
+                f"({config.ram_headroom_gb:g} GB) kept for vLLM workers and other processes"
+            )
+            hints.append("lower ram_headroom_gb if the node can spare the memory")
+    if problems:
+        hints.append("set stage_weights: false on a model to load it from model_source instead")
+        raise StagingError(
+            "model weights do not fit on the node:\n  " + "\n  ".join(problems)
+            + "\nTo fix: " + "; or ".join(dict.fromkeys(hints)) + "."
+        )
+    return summary

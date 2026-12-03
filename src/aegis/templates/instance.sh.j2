@@ -95,11 +95,17 @@ if [ -z "${HF_TOKEN:-}" ]; then
     echo "Warning: HF_TOKEN not set. Gated models will fail to load." >&2
 fi
 export HF_HOME="{{ hf_home }}"
+{%- if hub_cache %}
+export HF_HUB_CACHE="{{ hub_cache }}"
+{%- endif %}
 {%- for name, value in env.items() %}
 export {{ name }}={{ value }}
 {%- endfor %}
 
-{{ numactl }}{{ container }}vllm serve {{ model }} \
+{{ numactl }}{{ container }}vllm serve {{ serve_path or model }} \
+{%- if serve_path %}
+    --served-model-name {{ model }} \
+{%- endif %}
 {%- if dtype %}
     --dtype {{ dtype }} \
 {%- endif %}

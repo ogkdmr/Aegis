@@ -101,8 +101,12 @@ class AegisConfig:
     # Startup timeout (seconds) for instances to become healthy
     startup_timeout: int = 600
 
-    # Memory (GiB) to leave free when staging into a RAM-backed (tmpfs) /tmp
-    tmpfs_headroom_gb: float = 64.0
+    # Node-local dirs for plain checkpoints. The first is the served dir; with
+    # more than one, weight shards are spread over them and symlinked into it.
+    stage_dirs: list[str] = field(default_factory=lambda: ["/tmp"])
+
+    # RAM (GB) that must stay available after staging into RAM-backed dirs
+    ram_headroom_gb: float = 200.0
 
     # Path to a conda environment containing the aegis package (for submit)
     aegis_env: Optional[str] = None
@@ -189,6 +193,13 @@ def validate_config(config: AegisConfig) -> None:
         raise ValueError(
             "frameworks_module is an alternative to conda_env and apptainer_image; set only one"
         )
+    dirs = config.stage_dirs
+    if (not isinstance(dirs, list) or not dirs
+            or not all(isinstance(d, str) and d.startswith("/") for d in dirs)):
+        raise ValueError(f"stage_dirs must be a non-empty list of absolute paths, got {dirs!r}")
+    config.stage_dirs = [str(Path(d)) for d in dirs]
+    if len(set(config.stage_dirs)) != len(config.stage_dirs):
+        raise ValueError(f"stage_dirs has duplicates: {dirs!r}")
     for m in config.models:
         name = m.model or "<unnamed model>"
         for attr in ("instances", "tensor_parallel_size", "pipeline_parallel_size"):
@@ -287,7 +298,7 @@ def config_to_yaml(config: AegisConfig) -> str:
         data["frameworks_module"] = config.frameworks_module
     if config.apptainer_image:
         data["apptainer_image"] = config.apptainer_image
-    for name in ("registry_port", "startup_timeout", "tmpfs_headroom_gb"):
+    for name in ("registry_port", "startup_timeout", "stage_dirs", "ram_headroom_gb"):
         if getattr(config, name) != getattr(defaults, name):
             data[name] = getattr(config, name)
 

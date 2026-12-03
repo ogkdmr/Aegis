@@ -12,8 +12,16 @@ import tempfile
 from pathlib import Path
 
 from .config import AegisConfig, load_config, merge_cli_args, validate_config, _normalize_models
-from .launcher import launch_instances, stage_conda_env, stage_apptainer_image, stage_weights, set_verbose as _launcher_set_verbose
+from .launcher import (
+    download_missing_weights,
+    launch_instances,
+    stage_apptainer_image,
+    stage_conda_env,
+    stage_weights,
+    set_verbose as _launcher_set_verbose,
+)
 from .registry import ServiceRegistryClient, ServiceStatus
+from .staging import StagingError, check_capacity, plan_staging
 from .scheduler import (
     SSHConnection,
     generate_pbs_script,
@@ -208,19 +216,29 @@ def cmd_launch(args) -> None:
     _check_gated_models(config)
 
     staging_times: dict[str, float] = {}
-    if not args.skip_staging:
-        t = stage_conda_env(config)
-        if t is not None:
-            staging_times["conda_env"] = t
-        t = stage_apptainer_image(config)
-        if t is not None:
-            staging_times["apptainer_image"] = t
-        t = stage_weights(config)
-        if t is not None:
-            staging_times["weights"] = t
-    else:
-        print("Skipping conda env and weight staging (--skip-staging)", file=sys.stderr)
-    launch_instances(config, staging_times=staging_times or None)
+    try:
+        if not args.skip_staging:
+            download_missing_weights(config)
+            # Plan and check capacity before copying anything (fail fast).
+            plan = plan_staging(config)
+            print("Staging plan (per node):", file=sys.stderr)
+            for line in check_capacity(plan, config):
+                print(f"  {line}", file=sys.stderr)
+            t = stage_conda_env(config)
+            if t is not None:
+                staging_times["conda_env"] = t
+            t = stage_apptainer_image(config)
+            if t is not None:
+                staging_times["apptainer_image"] = t
+            t = stage_weights(config, plan)
+            if t is not None:
+                staging_times["weights"] = t
+        else:
+            print("Skipping conda env and weight staging (--skip-staging)", file=sys.stderr)
+        launch_instances(config, staging_times=staging_times or None)
+    except StagingError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 # ---------------------------------------------------------------------------

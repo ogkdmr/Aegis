@@ -59,7 +59,8 @@ def test_global_defaults():
     c = AegisConfig()
     assert c.frameworks_module is None
     assert c.startup_timeout == 600
-    assert c.tmpfs_headroom_gb == 64.0
+    assert c.stage_dirs == ["/tmp"]
+    assert c.ram_headroom_gb == 200.0
 
 
 def test_parse_contract_example(tmp_path):
@@ -163,7 +164,8 @@ def test_yaml_round_trip_of_every_new_field():
         frameworks_module="frameworks/2026.1.0",
         startup_timeout=1800,
         registry_port=9000,
-        tmpfs_headroom_gb=128.0,
+        stage_dirs=["/tmp", "/dev/shm"],
+        ram_headroom_gb=300.0,
         models=[ModelConfig(
             model="ergo",
             tensor_parallel_size=4,
@@ -184,7 +186,7 @@ def test_yaml_round_trip_of_every_new_field():
     back = AegisConfig(**{k: v for k, v in yaml.safe_load(text).items() if k != "models"},
                        models=[ModelConfig(**e) for e in yaml.safe_load(text)["models"]])
     assert back.models == c.models
-    for name in ("frameworks_module", "startup_timeout", "registry_port", "tmpfs_headroom_gb"):
+    for name in ("frameworks_module", "startup_timeout", "registry_port", "stage_dirs", "ram_headroom_gb"):
         assert getattr(back, name) == getattr(c, name)
 
 
@@ -198,7 +200,7 @@ def test_round_trip_through_load_config(tmp_path):
 def test_defaults_are_not_written():
     text = config_to_yaml(AegisConfig(models=[ModelConfig(model="m")]))
     assert yaml.safe_load(text)["models"] == [{"model": "m"}]
-    for name in ("startup_timeout", "registry_port", "tmpfs_headroom_gb", "frameworks_module"):
+    for name in ("startup_timeout", "registry_port", "stage_dirs", "ram_headroom_gb", "frameworks_module"):
         assert name not in text
 
 
@@ -215,3 +217,15 @@ def test_cli_pipeline_parallel_and_frameworks_module():
     _normalize_models(c)
     assert c.frameworks_module == "frameworks/2026.1.0"
     assert c.models[0].tiles_per_instance == 12
+
+
+@pytest.mark.parametrize("dirs", [[], ["tmp"], "/tmp", ["/tmp", "/tmp/"]])
+def test_invalid_stage_dirs(dirs):
+    with pytest.raises(ValueError, match="stage_dirs"):
+        validate_config(AegisConfig(stage_dirs=dirs))
+
+
+def test_stage_dirs_are_normalized():
+    c = AegisConfig(stage_dirs=["/tmp/", "/dev/shm"])
+    validate_config(c)
+    assert c.stage_dirs == ["/tmp", "/dev/shm"]

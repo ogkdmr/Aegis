@@ -3,6 +3,7 @@
 import errno
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ from pathlib import Path
 from jinja2 import Environment, PackageLoader
 
 from .config import AegisConfig, ModelConfig
+from .staging import GB, StagePlan, hub_cache, plan_staging, served_path
 
 _verbose = False
 
@@ -138,15 +140,16 @@ def stage_apptainer_image(config: AegisConfig) -> float | None:
     return elapsed
 
 
-def _download_hf_weights(config: AegisConfig) -> None:
+def download_missing_weights(config: AegisConfig) -> None:
     """Download model weights from HuggingFace Hub.
 
     Two cases trigger a download:
     - model_source is set but the path does not yet exist on disk: weights are
-      downloaded directly into model_source so the same config can be reused on
-      future runs without re-downloading.
+      downloaded directly into model_source (a plain checkpoint directory) so
+      the same config can be reused on future runs without re-downloading.
     - download_weights is True and no model_source is set: weights are
-      downloaded into hf_home and model_source is set to the resulting path.
+      downloaded into the {hf_home}/hub cache on this node and model_source is
+      set to the resulting models--<org>--<name> tree.
     """
     needs_download = [
         m for m in config.models
@@ -178,49 +181,68 @@ def _download_hf_weights(config: AegisConfig) -> None:
             snapshot_download(m.model, local_dir=m.model_source, token=token)
             print(f"Downloaded {m.model} to {m.model_source}", file=sys.stderr)
         else:
-            # download_weights=True, no model_source: download into hf_home cache
+            # download_weights=True, no model_source: download into the hf_home cache
             print(f"Downloading weights from HuggingFace Hub: {m.model}", file=sys.stderr)
-            downloaded_path = snapshot_download(m.model, cache_dir=config.hf_home, token=token)
-            print(f"Downloaded {m.model} to {downloaded_path}", file=sys.stderr)
-            m.model_source = downloaded_path
+            snapshot = snapshot_download(m.model, cache_dir=f"{config.hf_home}/hub", token=token)
+            print(f"Downloaded {m.model} to {snapshot}", file=sys.stderr)
+            m.model_source = str(Path(snapshot).parents[1])  # .../models--<org>--<name>
 
 
-def stage_weights(config: AegisConfig) -> float | None:
-    """Compile bcast (if needed) and broadcast model weights to local storage.
-
-    Returns the total elapsed time in seconds, or None if staging was skipped.
-    """
-    _download_hf_weights(config)
-
-    if not any(m.model_source for m in config.models):
-        print("No model_source specified, skipping weight staging.", file=sys.stderr)
-        return None
-
-    bcast_bin = _ensure_bcast()
-
-    dest = f"{config.hf_home}/hub"
+def _bcast(bcast_bin: Path, args: list[str], label: str) -> None:
+    """Broadcast to every node of the job (one rank per node), or exit."""
     env = os.environ.copy()
     env["MPIR_CVAR_CH4_OFI_ENABLE_MULTI_NIC_STRIPING"] = "1"
     env["MPIR_CVAR_CH4_OFI_MAX_NICS"] = "4"
+    cmd = ["mpiexec", "-ppn", "1", "--cpu-bind", "numa", str(bcast_bin), *args]
+    _vlog(f"  [weight-stage] {shlex.join(cmd)}")
+    t0 = time.monotonic()
+    if subprocess.run(cmd, env=env).returncode != 0:
+        print(f"Weight staging failed for {label}.", file=sys.stderr)
+        sys.exit(1)
+    print(f"Weight staging complete for {label} ({time.monotonic() - t0:.1f}s).", file=sys.stderr)
+
+
+def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float | None:
+    """Compile bcast (if needed) and broadcast model weights to node-local dirs.
+
+    Runs the copies of a staging plan (see staging.plan_staging), then puts
+    the symlinks for shards placed outside the primary stage dir on every
+    node. Returns the total elapsed time in seconds, or None if staging was
+    skipped.
+    """
+    if plan is None:
+        download_missing_weights(config)
+        plan = plan_staging(config)
+    if not plan.copies:
+        print("No model weights to stage.", file=sys.stderr)
+        return None
+
+    bcast_bin = _ensure_bcast()
+    work = Path(config.endpoints_file).resolve().parent / "stage"
+    work.mkdir(parents=True, exist_ok=True)
 
     t_total = time.monotonic()
-    for m in config.models:
-        if not m.model_source:
-            continue
-        source = m.model_source
-        bcast_cmd = ["mpiexec", "-ppn", "1", "--cpu-bind", "numa", str(bcast_bin)]
-        if m.download_weights:
-            bcast_cmd.append("--no-root-write")
-        bcast_cmd.extend([source, dest])
-        print(f"Staging weights: {source} -> {dest}", file=sys.stderr)
-        _vlog(f"  [weight-stage] {shlex.join(bcast_cmd)}")
-        t0 = time.monotonic()
-        result = subprocess.run(bcast_cmd, env=env)
-        if result.returncode != 0:
-            print(f"Weight staging failed for {source}.", file=sys.stderr)
-            sys.exit(1)
-        elapsed = time.monotonic() - t0
-        print(f"Weight staging complete for {source} ({elapsed:.1f}s).", file=sys.stderr)
+    for i, copy in enumerate(plan.copies):
+        args = ["--no-root-write"] if copy.no_root_write else []
+        if copy.entries is None:
+            args += [str(copy.source), str(Path(copy.target).parent)]
+        else:
+            listing = work / f"{i}_{copy.source.name}.list"
+            listing.write_text("".join(f"{e}\n" for e in copy.entries))
+            args += ["--files-from", str(listing), str(copy.source), copy.target]
+        print(f"Staging weights: {copy.source} -> {copy.target} ({copy.nbytes / GB:.1f} GB)",
+              file=sys.stderr)
+        _bcast(bcast_bin, args, f"{copy.source} -> {copy.target}")
+
+    for served_dir, links in plan.links.items():
+        # Build the symlinks once on the shared filesystem; bcast copies them as links.
+        tree = work / "links" / Path(served_dir).name
+        shutil.rmtree(tree, ignore_errors=True)
+        tree.mkdir(parents=True)
+        for name, shard in links.items():
+            (tree / name).symlink_to(shard)
+        print(f"Linking {len(links)} shard(s) into {served_dir}", file=sys.stderr)
+        _bcast(bcast_bin, [str(tree), str(Path(served_dir).parent)], f"shard links in {served_dir}")
 
     total_elapsed = time.monotonic() - t_total
     print("All weight staging complete.", file=sys.stderr)
@@ -416,6 +438,8 @@ def launch_instances(
             frameworks_module=config.frameworks_module,
             apptainer_image=config.apptainer_image,
             hf_hub_offline=bool(model_cfg.model_source),
+            serve_path=served_path(model_cfg, config.stage_dirs),
+            hub_cache=hub_cache(model_cfg),
             ze_affinity_mask=ze_affinity_mask,
             modelinfo_cache_script=str(
                 _project_root() / "tools" / "vllm_build_all_modelinfo_caches.py"
