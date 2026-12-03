@@ -15,6 +15,7 @@ from .config import AegisConfig, load_config, merge_cli_args, validate_config, _
 from .launcher import (
     download_missing_weights,
     launch_instances,
+    preflight_env,
     stage_apptainer_image,
     stage_conda_env,
     stage_weights,
@@ -230,11 +231,15 @@ def cmd_launch(args) -> None:
             t = stage_apptainer_image(config)
             if t is not None:
                 staging_times["apptainer_image"] = t
+        else:
+            print("Skipping conda env and weight staging (--skip-staging)", file=sys.stderr)
+        # Check the environment on one node before spending time on weights.
+        if not args.skip_preflight:
+            preflight_env(config)
+        if not args.skip_staging:
             t = stage_weights(config, plan)
             if t is not None:
                 staging_times["weights"] = t
-        else:
-            print("Skipping conda env and weight staging (--skip-staging)", file=sys.stderr)
         launch_instances(config, staging_times=staging_times or None)
     except StagingError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -592,6 +597,10 @@ def main(argv: list[str] | None = None) -> None:
     launch_parser.add_argument(
         "--skip-staging", action="store_true", dest="skip_staging",
         help="Skip conda env and weight staging (use when already staged)",
+    )
+    launch_parser.add_argument(
+        "--skip-preflight", action="store_true", dest="skip_preflight",
+        help="Skip the one-node environment check (torch, XPU tiles, vLLM) before launching",
     )
     launch_parser.set_defaults(func=cmd_launch)
 

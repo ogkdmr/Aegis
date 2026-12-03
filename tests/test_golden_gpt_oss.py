@@ -29,7 +29,16 @@ INTENDED = {
             "fi\n",
         ),
     ],
-    "pbs": [],
+    "pbs": [
+        # ExaForge #14: end the job when aegis launch fails instead of
+        # sleeping until walltime.
+        (
+            "aegis launch --config /home/user/local_runs/20260101_000000/.aegis_config.yaml\n",
+            "# Fail fast: if no instance comes up, end the job (freeing the nodes) instead\n"
+            "# of sleeping until walltime. Scripts and logs stay in /home/user/local_runs/20260101_000000.\n"
+            "aegis launch --config /home/user/local_runs/20260101_000000/.aegis_config.yaml || exit 1\n",
+        ),
+    ],
 }
 
 

@@ -41,7 +41,9 @@ fi
 cat > {{ run_dir }}/.aegis_config.yaml << 'AEGIS_CONFIG_EOF'
 {{ config_yaml }}AEGIS_CONFIG_EOF
 
-aegis launch --config {{ run_dir }}/.aegis_config.yaml
+# Fail fast: if no instance comes up, end the job (freeing the nodes) instead
+# of sleeping until walltime. Scripts and logs stay in {{ run_dir }}.
+aegis launch --config {{ run_dir }}/.aegis_config.yaml || exit 1
 
 {% if config.bench %}
 echo "Running benchmark..."

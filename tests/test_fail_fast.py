@@ -1,0 +1,209 @@
+"""Fail fast, keep the evidence, and check the environment first (ExaForge #14)."""
+import shutil
+import subprocess
+import urllib.error
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from aegis import launcher
+from aegis.config import AegisConfig, ModelConfig
+from aegis.scheduler import generate_pbs_script
+
+from tests.helpers import fake_nodes, run_with_stubs
+
+needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+NODE = fake_nodes(1)[0]
+
+
+def _proc(returncode=None):
+    proc = MagicMock()
+    proc.poll.return_value = returncode
+    proc.returncode = returncode
+    return proc
+
+
+class _Clock:
+    """time.monotonic() that advances by `step` seconds per call."""
+    def __init__(self, step=1.0):
+        self.now, self.step = 0.0, step
+
+    def __call__(self):
+        self.now += self.step
+        return self.now
+
+
+def _health(ok: set):
+    """An opener whose /health answers 200 only for the ports in ok."""
+    def open_(url, timeout):
+        port = int(url.split(":")[-1].split("/")[0])
+        if port not in ok:
+            raise urllib.error.URLError("connection refused")
+        resp = MagicMock(status=200)
+        resp.__enter__.return_value = resp
+        return resp
+    opener = MagicMock()
+    opener.open.side_effect = open_
+    return opener
+
+
+def _wait(endpoints, ok, **kw):
+    with patch.object(launcher.urllib.request, "build_opener", return_value=_health(ok)), \
+         patch.object(launcher.time, "sleep") as sleep, \
+         patch.object(launcher.time, "monotonic", _Clock()):
+        healthy = launcher._wait_for_instances(endpoints, **kw)
+    return healthy, sleep.call_count
+
+
+def test_exited_instance_fails_without_waiting_for_the_timeout():
+    healthy, sleeps = _wait([(NODE, 8000)], ok=set(), timeout=600, procs=[_proc(1)])
+    assert healthy == [] and sleeps == 0
+
+
+def test_exit_of_one_instance_does_not_stop_the_others():
+    eps = [(NODE, 8000), (NODE, 8001)]
+    healthy, _ = _wait(eps, ok={8001}, timeout=600, procs=[_proc(0), _proc(None)])
+    assert healthy == [(NODE, 8001)]
+
+
+def test_per_instance_timeouts():
+    eps = [(NODE, 8000), (NODE, 8001)]
+    clock_ok = {8001}
+    healthy, sleeps = _wait(eps, ok=clock_ok, timeout=[5, 1800], procs=[_proc(None), _proc(None)])
+    assert healthy == [(NODE, 8001)]
+
+
+def test_timeout_still_applies_without_procs():
+    healthy, sleeps = _wait([(NODE, 8000)], ok=set(), timeout=30)
+    assert healthy == [] and 0 < sleeps < 30
+
+
+def _launch_nothing_healthy(tmp_path, monkeypatch, cfg):
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    cfg.endpoints_file = str(tmp_path / "run" / "aegis_endpoints.txt")
+    procs, cmds = [], []
+
+    def popen(cmd):
+        cmds.append(cmd)
+        procs.append(_proc(None))
+        return procs[-1]
+
+    heartbeat = _proc(None)
+    with patch.object(launcher, "_get_allocated_nodes", return_value=fake_nodes(1)), \
+         patch.object(launcher, "_popen_with_retry", side_effect=popen), \
+         patch.object(launcher.subprocess, "Popen", return_value=heartbeat), \
+         patch.object(launcher, "_wait_for_instances", return_value=[]):
+        with pytest.raises(SystemExit) as exit_:
+            launcher.launch_instances(cfg)
+    return exit_.value.code, procs, heartbeat, cmds
+
+
+def test_no_healthy_instance_exits_and_stops_everything(tmp_path, monkeypatch):
+    cfg = AegisConfig(models=[ModelConfig(model="m", instances=2, tensor_parallel_size=4)])
+    code, procs, heartbeat, _ = _launch_nothing_healthy(tmp_path, monkeypatch, cfg)
+    assert code == 1
+    assert all(p.terminate.called for p in procs) and heartbeat.terminate.called
+
+
+def test_scripts_and_logs_are_kept_in_the_run_dir(tmp_path, monkeypatch):
+    cfg = AegisConfig(models=[ModelConfig(model="org/m", instances=2, tensor_parallel_size=4)])
+    _, _, _, cmds = _launch_nothing_healthy(tmp_path, monkeypatch, cfg)
+    run = tmp_path / "run"
+    scripts = sorted(run.glob("aegis_org_m_i*.sh"))
+    assert len(scripts) == 2  # not deleted after the wait
+    for cmd, script in zip(cmds, scripts):
+        stem = f"{run}/logs/{Path(cmd[-1]).stem}.%h"
+        assert cmd[cmd.index("-o") + 1] == f"{stem}.out"
+        assert cmd[cmd.index("-e") + 1] == f"{stem}.err"
+    assert (run / "logs" / "heartbeat.log").exists()
+
+
+def test_per_model_startup_timeout_reaches_the_wait(tmp_path, monkeypatch):
+    cfg = AegisConfig(startup_timeout=600, models=[
+        ModelConfig(model="slow", tensor_parallel_size=12, startup_timeout=1800),
+        ModelConfig(model="fast", tensor_parallel_size=12),
+    ])
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    cfg.endpoints_file = str(tmp_path / "run" / "aegis_endpoints.txt")
+    with patch.object(launcher, "_get_allocated_nodes", return_value=fake_nodes(2)), \
+         patch.object(launcher, "_popen_with_retry", return_value=_proc(None)), \
+         patch.object(launcher.subprocess, "Popen"), \
+         patch.object(launcher, "_wait_for_instances", return_value=[(fake_nodes(2)[0], 8000)]) as wait:
+        launcher.launch_instances(cfg)
+    assert wait.call_args.kwargs["timeout"] == [1800, 600]
+
+
+def test_pbs_job_exits_when_launch_fails():
+    script = generate_pbs_script(AegisConfig(account="A", models=[ModelConfig(model="m")]), run_dir="/run")
+    assert "aegis launch --config /run/.aegis_config.yaml || exit 1\n" in script
+
+
+# -- one-node environment preflight -------------------------------------------
+
+MODULE = "frameworks/2026.1.0"
+
+
+def _preflight(tmp_path, cfg, rc=0, output="python 3.12.12  torch 2.13  vllm 0.26.1  XPU tiles 12\n"):
+    cfg.endpoints_file = str(tmp_path / "run" / "aegis_endpoints.txt")
+    calls = []
+
+    def run(cmd, stdout, stderr, timeout):
+        calls.append(cmd)
+        stdout.write(output)
+        if rc is None:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return MagicMock(returncode=rc)
+
+    with patch.object(launcher, "_get_allocated_nodes", return_value=fake_nodes(2)), \
+         patch.object(launcher.subprocess, "run", side_effect=run):
+        launcher.preflight_env(cfg)
+    return calls
+
+
+def _ergo_cfg():
+    return AegisConfig(frameworks_module=MODULE, models=[ModelConfig(
+        model="ergo", tensor_parallel_size=4, pipeline_parallel_size=3,
+        env={"PYTHONPATH": "/home/user/ergo/plugin"})])
+
+
+def test_preflight_runs_on_one_node_and_keeps_script_and_log(tmp_path):
+    (cmd,) = _preflight(tmp_path, _ergo_cfg())
+    assert cmd[:5] == ["mpiexec", "-n", "1", "--host", fake_nodes(2)[0]]
+    script = Path(cmd[-1])
+    assert script.parent == tmp_path / "run" and script.with_suffix(".log").exists()
+    text = script.read_text()
+    assert f"module load {MODULE}" in text and "export PYTHONPATH=/home/user/ergo/plugin" in text
+    assert "ls -l /opt/aurora" in text and "module -t list" in text
+    assert "torch.xpu.device_count()" in text and "if tiles < 12:" in text
+    assert "vllm serve" not in text and "load_harmony_encoding" not in text
+
+
+@pytest.mark.parametrize("rc,reason", [(3, "failed (exit code 3)"), (None, "timed out")])
+def test_preflight_failure_aborts_with_the_log_tail(tmp_path, capsys, rc, reason):
+    with pytest.raises(SystemExit) as exit_:
+        _preflight(tmp_path, _ergo_cfg(), rc=rc, output="ImportError: libmkl_intel_lp64.so.2\n")
+    assert exit_.value.code == 1
+    err = capsys.readouterr().err
+    assert reason in err and "libmkl_intel_lp64.so.2" in err
+
+
+def test_preflight_needs_the_tiles_the_node_will_use(tmp_path):
+    cfg = AegisConfig(models=[ModelConfig(model="m", instances=2, tensor_parallel_size=4)])
+    (cmd,) = _preflight(tmp_path, cfg)
+    assert "if tiles < 8:" in Path(cmd[-1]).read_text()
+
+
+@needs_bash
+def test_preflight_script_runs_and_feeds_the_check_to_python(tmp_path):
+    (cmd,) = _preflight(tmp_path / "a", _ergo_cfg())
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "python").write_text('#!/bin/bash\ncat > "$STUB_OUT/python.stdin"\necho "python 3.12 ok"\n')
+    (stubs / "python").chmod(0o755)
+    (stubs / "ls").write_text("#!/bin/bash\necho 26.181.0\n")
+    (stubs / "ls").chmod(0o755)
+    run = run_with_stubs(Path(cmd[-1]).read_text(), tmp_path)
+    assert run["returncode"] == 0, run["stderr"]
+    fed = (tmp_path / "out" / "python.stdin").read_text()
+    assert "import vllm" in fed and 'entry_points(group="vllm.general_plugins")' in fed
