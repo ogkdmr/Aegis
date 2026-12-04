@@ -143,7 +143,7 @@ models:
     tensor_parallel_size: 4
     pipeline_parallel_size: 3
     env:
-      PYTHONPATH: /home/ogokdemir/ergo-chat/plugin
+      PYTHONPATH: /home/ogokdemir/ergo/plugin
       VLLM_XPU_ENABLE_XPU_GRAPH: "1"
     enforce_eager: false
     dtype: null

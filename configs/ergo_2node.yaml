@@ -17,7 +17,7 @@ models:
     tensor_parallel_size: 4
     pipeline_parallel_size: 6
     env:
-      PYTHONPATH: /home/ogokdemir/ergo-chat/plugin
+      PYTHONPATH: /home/ogokdemir/ergo/plugin
       VLLM_WORKER_MULTIPROC_METHOD: spawn
       TORCH_COMPILE_DISABLE: "1"
       CCL_PROCESS_LAUNCHER: "None"

@@ -160,7 +160,7 @@ models:
     model_source: /lus/flare/projects/ModCon/ogokdemir/models/Ergo   # plain checkpoint dir
     tensor_parallel_size: 4
     pipeline_parallel_size: 3      # 12 tiles: one instance per node
-    env: {PYTHONPATH: /home/ogokdemir/ergo-chat/plugin, VLLM_XPU_ENABLE_XPU_GRAPH: "1"}
+    env: {PYTHONPATH: /home/ogokdemir/ergo/plugin, VLLM_XPU_ENABLE_XPU_GRAPH: "1"}
     enforce_eager: false           # allow XPU decode graphs
     dtype: null                    # omit --dtype
     trust_remote_code: false

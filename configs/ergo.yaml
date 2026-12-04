@@ -24,7 +24,7 @@ models:
     env:
       # The Ergo vLLM plugin. The chat-features branch adds the ergo tokenizer,
       # chat renderer and the reasoning/tool-call parsers used below.
-      PYTHONPATH: /home/ogokdemir/ergo-chat/plugin
+      PYTHONPATH: /home/ogokdemir/ergo/plugin
       VLLM_WORKER_MULTIPROC_METHOD: spawn
       TORCH_COMPILE_DISABLE: "1"
       CCL_PROCESS_LAUNCHER: "None"
