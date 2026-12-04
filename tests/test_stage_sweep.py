@@ -186,3 +186,20 @@ def test_a_plan_that_does_not_fit_is_never_staged(sweep, tmp_path, monkeypatch, 
     with pytest.raises(SystemExit, match="do not fit on the node") as exit_:
         sweep.main()
     assert staged == [] and str(exit_.value.code).startswith("Error: ")
+
+
+def test_dereferenced_copies_evict_what_tar_reads_through_linked_dirs(sweep, tmp_path):
+    # Copilot review on PR #8 (P2): Path.rglob does not descend into symlinked
+    # dirs, but tar --dereference reads through them, so those files stayed
+    # in the page cache and sped up the next run.
+    src, blobs = tmp_path / "Ckpt", tmp_path / "blobs"
+    (src / "shards").mkdir(parents=True)
+    (blobs / "deep").mkdir(parents=True)
+    (blobs / "deep" / "w.safetensors").write_text("x")
+    (src / "shards" / "linked").symlink_to(blobs)          # a dir link inside an entry
+    (blobs / "deep" / "up").symlink_to(blobs)              # and a cycle back up
+    deref = StagePlan(copies=[Copy(src, "/tmp/Ckpt", 1, entries=["shards"], dereference=True)])
+    files = sweep.source_files(deref)
+    assert [p.name for p in files] == ["w.safetensors"]    # found once, despite the cycle
+    plain = StagePlan(copies=[Copy(src, "/tmp/Ckpt", 1, entries=["shards"])])
+    assert sweep.source_files(plain) == []                 # tar sends the link, not what it points to

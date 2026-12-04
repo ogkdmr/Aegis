@@ -47,14 +47,29 @@ def cached_gb(meminfo: str = "/proc/meminfo") -> float:
     return float("nan")
 
 
+def _files_under(top: Path, follow: bool) -> list[Path]:
+    """The regular files under *top*, through symlinked dirs too if *follow*
+    (tar --dereference). Each dir is walked once, so a link back up cannot loop."""
+    files, seen = [], set()
+    for root, dirs, names in os.walk(top, followlinks=follow):
+        st = os.stat(root)
+        if (st.st_dev, st.st_ino) in seen:
+            dirs[:] = []
+            continue
+        seen.add((st.st_dev, st.st_ino))
+        files += [p for p in (Path(root, n) for n in names) if p.is_file()]
+    return files
+
+
 def source_files(plan: StagePlan) -> list[Path]:
-    """Every regular file the plan's copies read, symlinks followed."""
+    """Every regular file the plan's copies read: through symlinked dirs only
+    for a --dereference copy, as tar does."""
     files: list[Path] = []
     for copy in plan.copies:
         tops = [copy.source / e for e in copy.entries] if copy.entries is not None else [copy.source]
         for top in tops:
             if top.is_dir():
-                files += [p for p in top.rglob("*") if p.is_file()]
+                files += _files_under(top, copy.dereference)
             elif top.is_file():
                 files.append(top)
     return files
