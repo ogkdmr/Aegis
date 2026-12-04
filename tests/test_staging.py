@@ -416,3 +416,18 @@ def test_nothing_staged_skips_the_ram_check(tmp_path, node):
     low.write_text(f"MemAvailable: {10 * GB // 1024} kB\n")
     cfg = AegisConfig(stage_dirs=[node["tmp"]], models=[ModelConfig(model="org/m")])
     assert check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], str(low)) == []
+
+
+def test_split_staging_never_copies_a_source_onto_itself(tmp_path, node):
+    # Copilot review on PR #7 (P1): with model_source: /dev/shm/Ergo and
+    # stage_dirs [/tmp, /dev/shm], the /dev/shm copy targeted its own source
+    # without --no-root-write, and its bytes were counted again.
+    import shutil as sh
+    source = Path(node["shm"]) / "Ergo"
+    sh.move(str(make_ergo(tmp_path / "build")), str(source))
+    cfg = _ergo_config(source, [node["tmp"], node["shm"]])
+    plan = plan_staging(cfg, node["mounts"])
+    by_target = {c.target: c for c in plan.copies}
+    assert by_target[str(source)].no_root_write
+    assert not by_target[f"{node['tmp']}/Ergo"].no_root_write
+    assert plan.usage[os.path.realpath(node["shm"])] == 0  # already resident on this node

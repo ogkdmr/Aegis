@@ -235,19 +235,20 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
         sizes = {e.name: tree_bytes(e) for e in source.iterdir()}
         shards = [n for n in sizes if n.endswith(SHARD_SUFFIX) and (source / n).is_file()
                   and not (source / n).is_symlink()]
-        in_place = _same_path(source, primary)  # e.g. downloaded into the primary dir
+        # A stage dir may already hold the source (e.g. a download into it): the
+        # first node skips that copy, and its bytes are already on the mount.
+        resident = {d: _same_path(source, f"{d}/{source.name}") for d in stage_dirs}
         placed = {d: [] for d in stage_dirs}
         placed[stage_dirs[0]] = [n for n in sizes if n not in shards]
-        account(primary, 0 if in_place else sum(sizes[n] for n in placed[stage_dirs[0]]))
+        account(primary, 0 if resident[stage_dirs[0]] else sum(sizes[n] for n in placed[stage_dirs[0]]))
         for name in sorted(shards, key=lambda n: (-sizes[n], n)):
             d = max(stage_dirs, key=lambda d: free_left[mount_of(d, mounts)])
             placed[d].append(name)
-            account(f"{d}/{source.name}", 0 if in_place and d == stage_dirs[0] else sizes[name])
+            account(f"{d}/{source.name}", 0 if resident[d] else sizes[name])
         for d, names in placed.items():
             if names:
                 plan.copies.append(Copy(source, f"{d}/{source.name}", sum(sizes[n] for n in names),
-                                        entries=sorted(names),
-                                        no_root_write=in_place and d == stage_dirs[0]))
+                                        entries=sorted(names), no_root_write=resident[d]))
         links = {n: f"{d}/{source.name}/{n}" for d in stage_dirs[1:] for n in sorted(placed[d])}
         if links:
             plan.links[primary] = links
