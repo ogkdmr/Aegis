@@ -99,6 +99,7 @@ class Copy:
     nbytes: int
     entries: Optional[list[str]] = None  # None copies the whole tree
     no_root_write: bool = False          # the first node already holds target
+    dereference: bool = False            # copy what symlinks point to (tar --dereference)
 
 
 @dataclass
@@ -111,19 +112,44 @@ class StagePlan:
     usage: dict[str, int] = field(default_factory=dict)
 
 
-def tree_bytes(path: str | Path) -> int:
+def tree_bytes(path: str | Path, follow: bool = False) -> int:
     """Bytes tar sends for path: regular files only. A symlink at path itself
-    is followed; symlinks inside it are not."""
-    st = os.stat(path)
-    if not stat.S_ISDIR(st.st_mode):
-        return st.st_size if stat.S_ISREG(st.st_mode) else 0
-    total = 0
-    for root, _dirs, files in os.walk(path):
-        for name in files:
-            st = os.lstat(os.path.join(root, name))
-            if stat.S_ISREG(st.st_mode):
-                total += st.st_size
-    return total
+    is followed; symlinks inside it only with follow (tar --dereference)."""
+    try:
+        st = os.stat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            return st.st_size if stat.S_ISREG(st.st_mode) else 0
+        total = 0
+        for root, _dirs, files in os.walk(path, followlinks=follow):
+            for name in files:
+                st = (os.stat if follow else os.lstat)(os.path.join(root, name))
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+        return total
+    except FileNotFoundError as exc:
+        raise StagingError(f"{path}: broken symlink or missing file: {exc.filename}") from exc
+
+
+def _within(root: Path, path: str) -> bool:
+    real_root = os.path.realpath(root)
+    return os.path.commonpath([real_root, os.path.realpath(path)]) == real_root
+
+
+def _links_outside(entry: Path, root: Path) -> bool:
+    """True if entry is, or contains, a symlink that resolves outside root.
+
+    tar copies a symlink as a link, which would dangle (or quietly point back
+    at the shared filesystem) in the staged copy.
+    """
+    if entry.is_symlink():
+        return not _within(root, str(entry))
+    if entry.is_dir():
+        for dirpath, dirnames, filenames in os.walk(entry):
+            for name in dirnames + filenames:
+                path = os.path.join(dirpath, name)
+                if os.path.islink(path) and not _within(root, path):
+                    return True
+    return False
 
 
 def unpacked_bytes(archive: str) -> int:
@@ -270,7 +296,10 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
                 "rename one of the directories"
             )
         staged[target] = source
-        if not plain or len(stage_dirs) == 1:
+        # Top-level entries that are, or hold, symlinks to outside the source
+        # are copied through those links; in-tree links stay links.
+        external = {e.name for e in source.iterdir() if _links_outside(e, source)} if plain else set()
+        if not plain or (len(stage_dirs) == 1 and not external):
             copy = _whole_copy(source, target)
             plan.copies.append(copy)
             # The first node, where this check runs, already holds a no_root_write copy.
@@ -279,9 +308,12 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
 
         primary = target
 
-        sizes = {e.name: tree_bytes(e) for e in source.iterdir()}
+        # Dereferenced entries count their targets; in-tree links are sent as
+        # links, so they count nothing.
+        sizes = {e.name: tree_bytes(e, follow=True) if e.name in external
+                 else 0 if e.is_symlink() else tree_bytes(e) for e in source.iterdir()}
         shards = [n for n in sizes if n.endswith(SHARD_SUFFIX) and (source / n).is_file()
-                  and not (source / n).is_symlink()]
+                  and (n in external or not (source / n).is_symlink())]
         # A stage dir may already hold the source (e.g. a download into it): the
         # first node skips that copy, and its bytes are already on the mount.
         resident = {d: _same_path(source, f"{d}/{source.name}") for d in stage_dirs}
@@ -293,9 +325,12 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
             placed[d].append(name)
             account(f"{d}/{source.name}", 0 if resident[d] else sizes[name])
         for d, names in placed.items():
-            if names:
-                plan.copies.append(Copy(source, f"{d}/{source.name}", sum(sizes[n] for n in names),
-                                        entries=sorted(names), no_root_write=resident[d]))
+            for dereference in (False, True):
+                group = sorted(n for n in names if (n in external) == dereference)
+                if group:
+                    plan.copies.append(Copy(source, f"{d}/{source.name}", sum(sizes[n] for n in group),
+                                            entries=group, no_root_write=resident[d],
+                                            dereference=dereference))
         links = {n: f"{d}/{source.name}/{n}" for d in stage_dirs[1:] for n in sorted(placed[d])}
         if links:
             plan.links[primary] = links

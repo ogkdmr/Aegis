@@ -83,3 +83,16 @@ def test_newline_in_a_listed_name_cannot_add_entries(bcast, tmp_path):
     assert sorted(p.name for p in target.iterdir()) == ["config.json", "evil\n.."]
     assert not list(target.parent.rglob("secret.txt"))
     assert "nul character" not in run.stderr  # read with --null, not tar's auto-detection
+
+
+def test_dereference_copies_the_link_target(bcast, tmp_path):
+    ckpt = _checkpoint(tmp_path)
+    (tmp_path / "outside.bin").write_bytes(b"outside data")
+    (ckpt / "linked.safetensors").symlink_to(tmp_path / "outside.bin")
+    listing = tmp_path / "deref.list"
+    listing.write_bytes(b"linked.safetensors\0")
+    target = tmp_path / "node tmp" / "Ckpt v2"
+    run = _run(bcast, "--dereference", "--files-from", str(listing), str(ckpt), str(target))
+    assert run.returncode == 0, run.stdout + run.stderr
+    staged = target / "linked.safetensors"
+    assert not staged.is_symlink() and staged.read_bytes() == b"outside data"

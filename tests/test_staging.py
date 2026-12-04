@@ -498,3 +498,43 @@ def test_unstaged_source_on_disk_skips_the_headroom_check(tmp_path, node):
     low.write_text(f"MemAvailable: {10 * GB // 1024} kB\n")
     cfg = _ergo_config(make_ergo(tmp_path / "lus"), [node["tmp"]], stage_weights=False)
     assert check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], str(low)) == []
+
+
+def _linked_checkpoint(root: Path) -> Path:
+    """A plain checkpoint with a shard symlinked to outside it, and an in-tree link."""
+    blobs = root / "blobs"
+    blobs.mkdir(parents=True)
+    with open(blobs / "shard2", "wb") as f:
+        f.truncate(5_000_000)
+    ckpt = root / "models" / "Ckpt"
+    ckpt.mkdir(parents=True)
+    (ckpt / "config.json").write_text("{}")
+    with open(ckpt / "model-00001-of-00002.safetensors", "wb") as f:
+        f.truncate(3_000_000)
+    (ckpt / "model-00002-of-00002.safetensors").symlink_to("../../blobs/shard2")
+    (ckpt / "alias.json").symlink_to("config.json")
+    return ckpt
+
+
+def test_shards_linked_from_outside_the_checkpoint_are_dereferenced(tmp_path, node):
+    # Copilot review on PR #7: a shard symlinked to outside the source dir was
+    # staged as the link itself, which dangles on the nodes, and counted as 0 bytes.
+    ckpt = _linked_checkpoint(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"]])
+    plan = plan_staging(cfg, node["mounts"])
+    by_kind = {c.dereference: c for c in plan.copies}
+    assert by_kind[True].entries == ["model-00002-of-00002.safetensors"]
+    assert by_kind[True].nbytes == 5_000_000  # the target's size
+    assert by_kind[False].entries == ["alias.json", "config.json", "model-00001-of-00002.safetensors"]
+    assert {c.target for c in plan.copies} == {f"{node['tmp']}/Ckpt"}
+    (plain_args, deref_args) = sorted(_stage(cfg, plan, tmp_path), key=lambda a: "--dereference" in a)
+    assert "--dereference" in deref_args and "--dereference" not in plain_args
+
+
+def test_linked_shards_are_placed_like_other_shards(tmp_path, node):
+    ckpt = _linked_checkpoint(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    plan = plan_staging(cfg, node["mounts"])
+    placed = {e: c for c in plan.copies for e in c.entries}
+    assert placed["model-00002-of-00002.safetensors"].dereference
+    assert sum(c.nbytes for c in plan.copies) == 8_000_000 + 2  # both shards plus config.json

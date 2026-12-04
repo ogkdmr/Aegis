@@ -94,6 +94,7 @@ int main(int argc, char **argv) {
     int rank;
     unsigned long long total_bytes = 0;
     int no_root_write = 0;
+    int dereference = 0;
 
     clock_gettime(CLOCK_MONOTONIC, &start);
 
@@ -104,6 +105,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--no-root-write") == 0) {
             no_root_write = 1;
+        } else if (strcmp(argv[i], "--dereference") == 0) {
+            dereference = 1;
         } else if (strcmp(argv[i], "--files-from") == 0 && i + 1 < argc) {
             files_from = strdup(argv[++i]);
         } else {
@@ -122,10 +125,10 @@ int main(int argc, char **argv) {
 
     if (npos < 1) {
         if (rank == 0) {
-            fprintf(stderr, "Usage: bcast [--no-root-write] [--files-from LIST] <src> [dest]\n"
+            fprintf(stderr, "Usage: bcast [--no-root-write] [--dereference] [--files-from LIST] <src> [dest]\n"
                             "  Copies <src> into <dest> on every rank. With --files-from, copies\n"
                             "  only the entries named in LIST (NUL-terminated paths relative to\n"
-                            "  <src>) into <dest>.\n");
+                            "  <src>) into <dest>. --dereference copies what symlinks point to.\n");
         }
         MPI_Finalize();
         return 1;
@@ -141,10 +144,16 @@ int main(int argc, char **argv) {
         if (last_idx > 0 && srcpath[last_idx] == '/') srcpath[last_idx] = '\0';
 
         char *dup = strdup(srcpath);
+        char *tar_argv[12];
+        int n = 0;
+        tar_argv[n++] = "tar";
+        if (dereference) tar_argv[n++] = "--dereference";
         if (files_from) {
             // Only the listed entries, relative to srcpath
-            char *tar_argv[] = {"tar", "-C", srcpath, "-cf", "-",
-                                "--null", "--verbatim-files-from", "-T", files_from, NULL};
+            char *rest[] = {"-C", srcpath, "-cf", "-", "--null", "--verbatim-files-from",
+                            "-T", files_from, NULL};
+            for (char **arg = rest; *arg; arg++) tar_argv[n++] = *arg;
+            tar_argv[n] = NULL;
             archive = spawn(tar_argv, 0, &archive_pid);
         } else {
             char *slash = strrchr(dup, '/');
@@ -160,7 +169,9 @@ int main(int argc, char **argv) {
                 // Use cwd as base if no path provided
             }
 
-            char *tar_argv[] = {"tar", "-C", left, "-cf", "-", "--", right, NULL};
+            char *rest[] = {"-C", left, "-cf", "-", "--", right, NULL};
+            for (char **arg = rest; *arg; arg++) tar_argv[n++] = *arg;
+            tar_argv[n] = NULL;
             archive = spawn(tar_argv, 0, &archive_pid);
         }
         CHECK_ERROR(!archive, "spawning tar (read)");
@@ -177,8 +188,8 @@ int main(int argc, char **argv) {
     if (!skip_write) {
         CHECK_ERROR(make_dirs(destdir) != 0, destdir);
 
-        char *tar_argv[] = {"tar", "-xf", "-", "-C", (char *)destdir, NULL};
-        dest = spawn(tar_argv, 1, &dest_pid);
+        char *untar_argv[] = {"tar", "-xf", "-", "-C", (char *)destdir, NULL};
+        dest = spawn(untar_argv, 1, &dest_pid);
         CHECK_ERROR(!dest, "spawning tar (write)");
     }
 

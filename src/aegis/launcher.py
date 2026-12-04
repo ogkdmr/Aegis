@@ -226,6 +226,8 @@ def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float |
     t_total = time.monotonic()
     for i, copy in enumerate(plan.copies):
         args = ["--no-root-write"] if copy.no_root_write else []
+        if copy.dereference:
+            args.append("--dereference")
         if copy.entries is None:
             args += [str(copy.source), str(Path(copy.target).parent)]
         else:
