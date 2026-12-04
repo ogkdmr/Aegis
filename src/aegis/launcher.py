@@ -228,7 +228,8 @@ def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float |
             args += [str(copy.source), str(Path(copy.target).parent)]
         else:
             listing = work / f"{i}_{copy.source.name}.list"
-            listing.write_text("".join(f"{e}\n" for e in copy.entries))
+            # NUL-terminated (read with tar --null): a name may contain newlines.
+            listing.write_bytes(b"".join(os.fsencode(e) + b"\0" for e in copy.entries))
             args += ["--files-from", str(listing), str(copy.source), copy.target]
         print(f"Staging weights: {copy.source} -> {copy.target} ({copy.nbytes / GB:.1f} GB)",
               file=sys.stderr)

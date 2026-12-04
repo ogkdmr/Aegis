@@ -124,7 +124,8 @@ int main(int argc, char **argv) {
         if (rank == 0) {
             fprintf(stderr, "Usage: bcast [--no-root-write] [--files-from LIST] <src> [dest]\n"
                             "  Copies <src> into <dest> on every rank. With --files-from, copies\n"
-                            "  only the entries named in LIST (paths relative to <src>) into <dest>.\n");
+                            "  only the entries named in LIST (NUL-terminated paths relative to\n"
+                            "  <src>) into <dest>.\n");
         }
         MPI_Finalize();
         return 1;
@@ -143,7 +144,7 @@ int main(int argc, char **argv) {
         if (files_from) {
             // Only the listed entries, relative to srcpath
             char *tar_argv[] = {"tar", "-C", srcpath, "-cf", "-",
-                                "--verbatim-files-from", "-T", files_from, NULL};
+                                "--null", "--verbatim-files-from", "-T", files_from, NULL};
             archive = spawn(tar_argv, 0, &archive_pid);
         } else {
             char *slash = strrchr(dup, '/');

@@ -275,9 +275,9 @@ def test_split_broadcasts_then_links(tmp_path, node):
     plan = plan_staging(cfg, node["mounts"])
     primary, secondary, links = _stage(cfg, plan, tmp_path)
     assert primary[0] == "--files-from" and primary[2:] == [str(ckpt), f"{node['tmp']}/Ergo"]
-    assert Path(primary[1]).read_text().split() == plan.copies[0].entries
+    assert Path(primary[1]).read_bytes().decode().split("\0")[:-1] == plan.copies[0].entries
     assert secondary[0] == "--files-from" and secondary[2:] == [str(ckpt), f"{node['shm']}/Ergo"]
-    assert Path(secondary[1]).read_text().split() == plan.copies[1].entries
+    assert Path(secondary[1]).read_bytes().decode().split("\0")[:-1] == plan.copies[1].entries
     tree, dest = links
     assert dest == node["tmp"] and Path(tree).name == "Ergo"
     assert {p.name: os.readlink(p) for p in Path(tree).iterdir()} == plan.links[f"{node['tmp']}/Ergo"]
@@ -462,3 +462,16 @@ def test_unpacked_size_is_measured_once_per_archive(tmp_path, monkeypatch):
     assert staging.unpacked_bytes(str(tarball)) == 1_000_000
     with patch("tarfile.open", side_effect=AssertionError("measured twice")):
         assert staging.unpacked_bytes(str(tarball)) == 1_000_000
+
+
+def test_file_lists_are_nul_separated(tmp_path, node):
+    # Copilot review on PR #7 (P1): newline-separated --files-from lists let
+    # an entry named "evil\n.." add ".." (the checkpoint's parent) to the copy.
+    ckpt = make_ergo(tmp_path)
+    (ckpt / "evil\n..").write_text("x")
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    plan = plan_staging(cfg, node["mounts"])
+    primary_args = _stage(cfg, plan, tmp_path)[0]
+    listed = Path(primary_args[1]).read_bytes()
+    assert listed == b"".join(os.fsencode(e) + b"\0" for e in plan.copies[0].entries)
+    assert "evil\n.." in plan.copies[0].entries and ".." not in plan.copies[0].entries

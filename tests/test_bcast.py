@@ -53,7 +53,7 @@ def test_listed_copy_with_spaces_in_paths(bcast, tmp_path):
     ckpt = _checkpoint(tmp_path)
     listing = tmp_path / "run dir" / "stage" / "0_Ckpt v2.list"
     listing.parent.mkdir(parents=True)
-    listing.write_text("config.json\nsub dir\nmodel-00002-of-00002.safetensors\n")
+    listing.write_bytes(b"config.json\0sub dir\0model-00002-of-00002.safetensors\0")
     target = tmp_path / "node shm" / "Ckpt v2"
     run = _run(bcast, "--files-from", str(listing), str(ckpt), str(target))
     assert run.returncode == 0, run.stdout + run.stderr
@@ -64,6 +64,22 @@ def test_listed_copy_with_spaces_in_paths(bcast, tmp_path):
 def test_missing_listed_entry_fails(bcast, tmp_path):
     ckpt = _checkpoint(tmp_path)
     listing = tmp_path / "bad.list"
-    listing.write_text("missing.safetensors\n")
+    listing.write_bytes(b"missing.safetensors\0")
     run = _run(bcast, "--files-from", str(listing), str(ckpt), str(tmp_path / "out"))
     assert run.returncode != 0
+
+
+def test_newline_in_a_listed_name_cannot_add_entries(bcast, tmp_path):
+    # Copilot review on PR #7 (P1): a name containing a newline must stay one
+    # entry; split on newlines, "evil\n.." archived the checkpoint's parent.
+    ckpt = _checkpoint(tmp_path)
+    (ckpt.parent / "secret.txt").write_text("not part of the checkpoint")
+    (ckpt / "evil\n..").write_text("x")
+    listing = tmp_path / "evil.list"
+    listing.write_bytes(b"config.json\0evil\n..\0")
+    target = tmp_path / "node tmp" / "Ckpt v2"
+    run = _run(bcast, "--files-from", str(listing), str(ckpt), str(target))
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert sorted(p.name for p in target.iterdir()) == ["config.json", "evil\n.."]
+    assert not list(target.parent.rglob("secret.txt"))
+    assert "nul character" not in run.stderr  # read with --null, not tar's auto-detection
