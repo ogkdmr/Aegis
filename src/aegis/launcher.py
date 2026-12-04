@@ -260,7 +260,9 @@ def _wait_for_instances(
     timeout is in seconds: one value, or one per endpoint. procs holds each
     endpoint's mpiexec process; an instance whose process exits is failed
     at once instead of being polled until its timeout, so a broken launch
-    ends in minutes. Returns the endpoints that became healthy.
+    ends in minutes. Processes stay watched until every instance is
+    settled, so one that exits after becoming healthy is failed too.
+    Returns the endpoints that became healthy and are still running.
     """
     # Bypass http_proxy env vars — health checks target internal compute nodes.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -274,11 +276,19 @@ def _wait_for_instances(
     while True:
         cycle += 1
         for endpoint, limit, proc in zip(endpoints, timeouts, procs):
-            if endpoint in ready_times or endpoint in failed:
+            if endpoint in failed:
                 continue
             node, port = endpoint
             elapsed = time.monotonic() - start
-            if proc is not None and proc.poll() is not None:
+            exited = proc is not None and proc.poll() is not None
+            if endpoint in ready_times:
+                if exited:  # healthy, then died while others were starting
+                    del ready_times[endpoint]
+                    failed[endpoint] = f"exited (code {proc.returncode}) after becoming healthy"
+                    print(f"Instance {node}:{port} exited with code {proc.returncode} "
+                          "after becoming healthy", file=sys.stderr)
+                continue
+            if exited:
                 failed[endpoint] = f"exited (code {proc.returncode})"
                 print(f"Instance {node}:{port} exited with code {proc.returncode} "
                       "before becoming healthy", file=sys.stderr)

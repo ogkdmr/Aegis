@@ -223,3 +223,21 @@ def test_failing_latest_link_update_does_not_fail_a_healthy_launch(tmp_path, mon
         launcher.launch_instances(cfg)
     assert "could not update" in capsys.readouterr().err
     assert (tmp_path / "local_runs" / "20260101_000000" / "aegis_endpoints.txt").read_text() == f"{NODE}:8000\n"
+
+
+def test_instance_that_exits_after_becoming_healthy_is_not_returned():
+    # Copilot review on PR #7: a ready endpoint's process was never checked
+    # again, so an instance that died while others were still starting was
+    # reported healthy and the job idled with no server.
+    calls = {"n": 0}
+
+    def poll():  # alive at the first check, exited from the second on
+        calls["n"] += 1
+        return None if calls["n"] == 1 else 1
+
+    dies = MagicMock(returncode=1)
+    dies.poll.side_effect = poll
+    eps = [(NODE, 8000), (NODE, 8001)]
+    healthy, _ = _wait(eps, ok={8000}, timeout=[600, 5], procs=[dies, _proc(None)])
+    assert healthy == []
+    assert calls["n"] >= 2
