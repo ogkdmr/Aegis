@@ -437,3 +437,10 @@ Copilot's final review at `060cedc` found three P1s in the round-1 fixes. The wo
 - the hint matching the real CXI message.
 
 All of these are tested on the login node: real bcast as one-rank jobs, and the helpers run locally.
+
+## 2026-12-04: the final round validated on Aurora (job 9160005, 2 nodes, at 7ac7193)
+- **The sweep** at `stage_streams` 8 passed every new step: the `--fresh-here` check on both nodes, `bcast --private` with its `fchdir` start, the finalize pass under PALS, and the guarded per-node delete. It staged 626.1 GB in 172.5 s (3.63 GB/s), with the page cache dropped first (21.5 GB cached).
+- **Then `aegis launch`** with `configs/ergo.yaml` (8 streams): 16 broadcasts, 8 at a time, staged 626.1 GB in **153.3 s (4.08 GB/s)**, each stream at 0.39–0.46 GiB/s.
+  - The links, the finalize pass and startup followed, and the instance was healthy **317.1 s** after the launch began. `/v1/models` answered from `/tmp/Ergo`.
+  - Ergo's cold start through Aegis is now about 5.3 min, down from about 16 min with one stream at a time.
+- **Across jobs:** 8 streams took 191.0 s (job 9159878), 172.5 s and 153.3 s. The spread comes from Lustre load and from where the nodes sit.
