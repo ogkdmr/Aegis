@@ -53,3 +53,28 @@ def test_cmd_submit_forwards_config_token(tmp_path, monkeypatch):
     assert submit.call_args.kwargs["hf_token"] == TOKEN
     written = list((tmp_path / "local_runs").rglob("*"))
     assert all(TOKEN not in p.read_text() for p in written if p.is_file())
+
+
+def test_remote_submit_sends_the_token_on_stdin_only(capsys):
+    # Copilot review on PR #7: `qsub -v HF_TOKEN=<value>` put the secret in the
+    # ssh argv (visible in ps on both hosts) and in the verbose log.
+    from aegis import scheduler
+
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return MagicMock(returncode=0, stdout="123.pbs\n", stderr="")
+
+    ssh = scheduler.SSHConnection("user@aurora.alcf.anl.gov")
+    scheduler.set_verbose(True)
+    try:
+        with patch.object(scheduler.subprocess, "run", side_effect=run):
+            assert scheduler.submit_job_remote("#!/bin/bash\n", ssh, hf_token=TOKEN) == "123.pbs"
+    finally:
+        scheduler.set_verbose(False)
+    assert all(TOKEN not in part for cmd, _ in calls for part in cmd)
+    (qsub_cmd, qsub_kwargs), = [(c, k) for c, k in calls if any("qsub" in part for part in c)]
+    assert "qsub -v HF_TOKEN ~/." in qsub_cmd[-1]  # passed by name
+    assert qsub_kwargs["input"] == TOKEN + "\n"     # value on the SSH session's stdin
+    assert TOKEN not in capsys.readouterr().err

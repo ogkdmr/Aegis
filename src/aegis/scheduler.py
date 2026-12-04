@@ -118,11 +118,12 @@ class SSHConnection:
             sys.exit(1)
         print("SSH connection established.", file=sys.stderr)
 
-    def run(self, command: str) -> subprocess.CompletedProcess:
+    def run(self, command: str, input: str | None = None) -> subprocess.CompletedProcess:
         """Run a command on the remote host over the existing connection.
 
         The command is wrapped in a login shell so that the user's profile
-        (module loads, PATH additions, etc.) is sourced.
+        (module loads, PATH additions, etc.) is sourced. input is sent to
+        the command's stdin, e.g. a secret that must not appear in argv.
         """
         _vlog(f"  [ssh] {command}")
         return subprocess.run(
@@ -132,6 +133,7 @@ class SSHConnection:
                 self.remote,
                 f"bash -l -c {shlex.quote(command)}",
             ],
+            input=input,
             capture_output=True,
             text=True,
         )
@@ -195,13 +197,17 @@ def submit_job_remote(script: str, ssh: SSHConnection, hf_token: str | None = No
     print(f"Copying PBS script to {ssh.remote}:{remote_script}", file=sys.stderr)
     ssh.scp_to(local_path, remote_script)
 
-    qsub_cmd = "qsub"
+    command = f"qsub {remote_script} && rm -f {remote_script}"
+    stdin = None
     if hf_token:
-        qsub_cmd += f" -v HF_TOKEN={shlex.quote(hf_token)}"
+        # The token travels on the SSH session's stdin, never in argv or logs:
+        # the remote shell reads it into HF_TOKEN and qsub -v forwards it by name.
+        command = f"IFS= read -r HF_TOKEN && export HF_TOKEN && qsub -v HF_TOKEN {remote_script} && rm -f {remote_script}"
+        stdin = hf_token + "\n"
 
     print("Submitting PBS job via SSH ...", file=sys.stderr)
-    _vlog(f"  [ssh-qsub] {qsub_cmd} {remote_script}")
-    result = ssh.run(f"{qsub_cmd} {remote_script} && rm -f {remote_script}")
+    _vlog(f"  [ssh-qsub] {command}")
+    result = ssh.run(command, input=stdin)
     if result.returncode != 0:
         # Clean up remote file on failure too
         ssh.run(f"rm -f {remote_script}")
