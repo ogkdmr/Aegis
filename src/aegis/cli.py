@@ -134,8 +134,13 @@ def _check_gated_models(config: AegisConfig) -> None:
         return  # can't check without the library; let it fail later
 
     for m in config.models:
+        # Gating matters only for downloads. A model served from a local checkpoint or
+        # cache (e.g. the served name "ergo") is not a Hub repo, and compute nodes have
+        # no direct internet, where an unbounded Hub query hung for minutes.
+        if m.model_source and os.path.exists(m.model_source):
+            continue
         try:
-            info = model_info(m.model)
+            info = model_info(m.model, timeout=10)
             if getattr(info, "gated", False):
                 print(
                     f"Error: Model '{m.model}' is gated and requires authentication.\n"

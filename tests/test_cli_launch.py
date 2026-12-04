@@ -53,3 +53,43 @@ def test_staging_error_exits_before_any_copy(tmp_path, capsys):
         _run(tmp_path, plan_error=StagingError("model weights do not fit on the node"))
     assert exit_.value.code == 1
     assert "do not fit" in capsys.readouterr().err
+
+
+# --- regressions from the first node validation (Ergo-Aurora-Deploy job 9158862) ----------
+
+def _cfg(tmp_path, model_source=None):
+    cfg = tmp_path / "c.yaml"
+    src = f"\n    model_source: {model_source}" if model_source else ""
+    cfg.write_text(f"models:\n  - model: ergo{src}\n")
+    from aegis.config import _normalize_models, load_config
+
+    config = load_config(str(cfg))
+    _normalize_models(config)
+    return config
+
+
+def test_gated_check_skips_local_checkpoints(tmp_path, monkeypatch):
+    """A served name like 'ergo' is not a Hub repo: asking the Hub about it from a compute
+    node (no internet) hung for ~9 min before preflight."""
+    ckpt = tmp_path / "Ergo"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text("{}")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    calls = []  # recorded, not raised: _check_gated_models swallows exceptions
+    with patch("huggingface_hub.model_info", side_effect=lambda *a, **k: calls.append(a)):
+        cli._check_gated_models(_cfg(tmp_path, ckpt))
+    assert calls == []
+
+
+def test_gated_check_is_bounded(tmp_path, monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    seen = {}
+
+    def fake_model_info(repo_id, **kwargs):
+        seen.update(kwargs)
+        raise OSError("offline")
+
+    with patch("huggingface_hub.model_info", side_effect=fake_model_info):
+        cli._check_gated_models(_cfg(tmp_path))
+    assert 0 < seen.get("timeout", 1e9) <= 15
+
