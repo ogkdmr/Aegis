@@ -18,7 +18,7 @@ from pathlib import Path
 from jinja2 import Environment, PackageLoader
 
 from .config import GPUS_PER_NODE, AegisConfig, ModelConfig
-from .staging import GB, StagePlan, hub_cache, plan_staging, served_path
+from .staging import GB, Copy, StagePlan, hub_cache, plan_staging, served_path, split_copy
 
 _verbose = False
 
@@ -190,12 +190,17 @@ def download_missing_weights(config: AegisConfig) -> None:
             m.model_source = str(Path(snapshot).parents[1])  # .../models--<org>--<name>
 
 
-def _bcast(bcast_bin: Path, args: list[str], label: str) -> None:
-    """Broadcast to every node of the job (one rank per node), or exit."""
+def _bcast_command(bcast_bin: Path, args: list[str]) -> tuple[list[str], dict[str, str]]:
+    """mpiexec running bcast on every node of the job (one rank per node), and its environment."""
     env = os.environ.copy()
     env["MPIR_CVAR_CH4_OFI_ENABLE_MULTI_NIC_STRIPING"] = "1"
     env["MPIR_CVAR_CH4_OFI_MAX_NICS"] = "4"
-    cmd = ["mpiexec", "-ppn", "1", "--cpu-bind", "numa", str(bcast_bin), *args]
+    return ["mpiexec", "-ppn", "1", "--cpu-bind", "numa", str(bcast_bin), *args], env
+
+
+def _bcast(bcast_bin: Path, args: list[str], label: str) -> None:
+    """Broadcast to every node of the job (one rank per node), or exit."""
+    cmd, env = _bcast_command(bcast_bin, args)
     _vlog(f"  [weight-stage] {shlex.join(cmd)}")
     t0 = time.monotonic()
     if subprocess.run(cmd, env=env).returncode != 0:
@@ -204,12 +209,88 @@ def _bcast(bcast_bin: Path, args: list[str], label: str) -> None:
     print(f"Weight staging complete for {label} ({time.monotonic() - t0:.1f}s).", file=sys.stderr)
 
 
+_STREAM_POLL = 0.5  # seconds between checks on running broadcasts
+_STOP_GRACE = 30    # seconds a terminated broadcast gets to exit before it is killed
+
+
+def _gbps(nbytes: int, seconds: float) -> str:
+    """A transfer rate for the staging report."""
+    return f"{nbytes / GB / seconds:.2f} GB/s" if seconds > 0 else "-- GB/s"
+
+
+def _stop_broadcasts(procs: list[subprocess.Popen]) -> None:
+    """Terminate the broadcasts still running; kill any that outlive _STOP_GRACE."""
+    for proc in procs:
+        if proc.poll() is None:
+            proc.terminate()
+    deadline = time.monotonic() + _STOP_GRACE
+    for proc in procs:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _bcast_streams(bcast_bin: Path, jobs: list[tuple[Copy, str, list[str]]], streams: int) -> None:
+    """Run the broadcasts up to `streams` at a time, one mpiexec each, or exit.
+
+    Each broadcast is reported as it finishes, then the wall time and the
+    aggregate rate. If one fails, the others are stopped (running ones are
+    terminated, the rest never start) and Aegis exits naming the failed one.
+    """
+    total = sum(copy.nbytes for copy, _, _ in jobs)
+    width = min(streams, len(jobs))
+    print(f"Staging weights: {total / GB:.1f} GB in {len(jobs)} broadcast(s), {width} at a time",
+          file=sys.stderr)
+    pending = list(jobs)
+    running: dict[subprocess.Popen, tuple[Copy, str, float]] = {}
+    done = 0
+    t0 = time.monotonic()
+    try:
+        while pending or running:
+            while pending and len(running) < streams:
+                copy, label, args = pending.pop(0)
+                cmd, env = _bcast_command(bcast_bin, args)
+                print(f"Staging weights: {label} ({copy.nbytes / GB:.1f} GB)", file=sys.stderr)
+                _vlog(f"  [weight-stage] {shlex.join(cmd)}")
+                # Concurrent mpiexec must not share one stdin (each forwards it to its rank 0).
+                proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL)
+                running[proc] = (copy, label, time.monotonic())
+            finished = [proc for proc in running if proc.poll() is not None]
+            if not finished:
+                time.sleep(_STREAM_POLL)
+                continue
+            for proc in finished:
+                copy, label, started = running.pop(proc)
+                elapsed = time.monotonic() - started
+                if proc.returncode == 0:
+                    done += 1
+                    print(f"Weight staging complete for {label} ({elapsed:.1f}s, "
+                          f"{_gbps(copy.nbytes, elapsed)}; {done}/{len(jobs)} done).", file=sys.stderr)
+                else:
+                    print(f"Weight staging failed for {label} (exit code {proc.returncode} "
+                          f"after {elapsed:.1f}s).", file=sys.stderr)
+            if any(proc.returncode != 0 for proc in finished):
+                if running or pending:
+                    print(f"Stopping weight staging: terminating {len(running)} running broadcast(s); "
+                          f"{len(pending)} not started.", file=sys.stderr)
+                sys.exit(1)
+    finally:
+        _stop_broadcasts(list(running))  # on a failure, or an interrupt
+    wall = time.monotonic() - t0
+    print(f"Weight staging complete: {total / GB:.1f} GB in {wall:.1f}s with {width} stream(s) "
+          f"({_gbps(total, wall)}).", file=sys.stderr)
+
+
 def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float | None:
     """Compile bcast (if needed) and broadcast model weights to node-local dirs.
 
     Runs the copies of a staging plan (see staging.plan_staging), then puts
     the symlinks for shards placed outside the primary stage dir on every
-    node. Returns the total elapsed time in seconds, or None if staging was
+    node. With stage_streams above 1, each copy of listed entries is split
+    by size into up to that many parts, and that many broadcasts run at
+    once. Returns the total elapsed time in seconds, or None if staging was
     skipped.
     """
     if plan is None:
@@ -222,9 +303,18 @@ def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float |
     bcast_bin = _ensure_bcast()
     work = Path(config.endpoints_file).resolve().parent / "stage"
     work.mkdir(parents=True, exist_ok=True)
+    streams = config.stage_streams
 
-    t_total = time.monotonic()
-    for i, copy in enumerate(plan.copies):
+    # Split each copy of listed entries into up to `streams` parts, and take
+    # the parts in turns (the first part of every copy, then the second, ...)
+    # so that concurrent broadcasts spread over the copies and their target
+    # dirs. With one stream these are the plan's copies, in its order.
+    splits = [split_copy(copy, streams) for copy in plan.copies]
+    order = [(parts[j], j + 1, len(parts))
+             for j in range(max(map(len, splits))) for parts in splits if j < len(parts)]
+    jobs = []
+    for i, (copy, part, nparts) in enumerate(order):
+        label = f"{copy.source} -> {copy.target}" + (f", part {part}/{nparts}" if nparts > 1 else "")
         args = ["--no-root-write"] if copy.no_root_write else []
         if copy.dereference:
             args.append("--dereference")
@@ -235,9 +325,16 @@ def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float |
             # NUL-terminated (read with tar --null): a name may contain newlines.
             listing.write_bytes(b"".join(os.fsencode(e) + b"\0" for e in copy.entries))
             args += ["--files-from", str(listing), str(copy.source), copy.target]
-        print(f"Staging weights: {copy.source} -> {copy.target} ({copy.nbytes / GB:.1f} GB)",
-              file=sys.stderr)
-        _bcast(bcast_bin, args, f"{copy.source} -> {copy.target}")
+        jobs.append((copy, label, args))
+
+    t_total = time.monotonic()
+    if streams == 1:
+        for copy, label, args in jobs:
+            print(f"Staging weights: {copy.source} -> {copy.target} ({copy.nbytes / GB:.1f} GB)",
+                  file=sys.stderr)
+            _bcast(bcast_bin, args, label)
+    else:
+        _bcast_streams(bcast_bin, jobs, streams)
 
     for served_dir, links in plan.links.items():
         # Build the symlinks once on the shared filesystem; bcast copies them as links.

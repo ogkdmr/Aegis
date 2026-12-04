@@ -1,7 +1,9 @@
 """Weight staging: checkpoint detection, layout over stage dirs, capacity checks (ExaForge #18)."""
+import itertools
 import os
 import re
 import shlex
+import subprocess
 from collections import namedtuple
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -638,3 +640,210 @@ def test_one_stage_dir_is_listed_when_several_streams_can_split_it(tmp_path, nod
     assert (copy.target, copy.entries) == (f"{node['tmp']}/Ergo", sorted(os.listdir(ckpt)))
     assert copy.nbytes == whole.copies[0].nbytes and listed.usage == whole.usage and listed.links == {}
     assert len(staging.split_copy(copy, 4)) == 4
+
+
+class _Clock:
+    """time.monotonic and time.sleep on a fake clock: only sleeping advances it."""
+    def __init__(self, interrupt_at=None):
+        self.now, self.interrupt_at = 0.0, interrupt_at
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        if self.interrupt_at is not None and self.now >= self.interrupt_at:
+            raise KeyboardInterrupt
+        self.now += seconds
+
+
+class _Bcast:
+    """One broadcast's mpiexec, running `duration` seconds of the fake clock."""
+    def __init__(self, clock, args, duration, code=0, stubborn=False):
+        self.clock, self.args, self.code, self.stubborn = clock, args, code, stubborn
+        self.started, self.end = clock.now, clock.now + duration
+        self.returncode = None
+        self.terminated = self.killed = False
+
+    def poll(self):
+        if self.returncode is None and self.clock.now >= self.end:
+            self.returncode = self.code
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        if not self.stubborn:  # mpiexec forwards SIGTERM to its ranks
+            self.returncode = -15
+
+    def kill(self):
+        self.killed, self.returncode = True, -9
+
+    def wait(self, timeout=None):
+        if self.poll() is None:
+            raise subprocess.TimeoutExpired("mpiexec", timeout)
+        return self.returncode
+
+
+def _stage_in_streams(cfg, plan, tmp_path, durations=(), codes=(), interrupt_at=None):
+    """stage_weights with mpiexec faked. The i-th broadcast started runs
+    durations[i] seconds (default 10) and exits with codes[i] (default 0).
+    Returns the broadcasts in start order, the links broadcasts as (time,
+    args, the copies' exit codes then), the most running at once, and the
+    exit code if Aegis exited ("interrupted" for Ctrl-C)."""
+    cfg.endpoints_file = str(tmp_path / "run" / "aegis_endpoints.txt")
+    clock = _Clock(interrupt_at)
+    procs, links, peak = [], [], [0]
+
+    def popen(cmd, env, stdin):
+        assert cmd[:6] == BCAST and stdin == subprocess.DEVNULL
+        assert env["MPIR_CVAR_CH4_OFI_MAX_NICS"] == "4"
+        peak[0] = max(peak[0], 1 + sum(p.returncode is None for p in procs))
+        i = len(procs)
+        procs.append(_Bcast(clock, cmd[6:], durations[i] if i < len(durations) else 10,
+                            codes[i] if i < len(codes) else 0))
+        return procs[-1]
+
+    def run(cmd, env):  # sequential broadcasts: the shard links
+        links.append((clock.now, cmd[6:], [p.returncode for p in procs]))
+        return MagicMock(returncode=0)
+
+    code = None
+    with patch.object(launcher, "_ensure_bcast", return_value=Path("/x/bcast")), \
+         patch.object(launcher.subprocess, "Popen", side_effect=popen), \
+         patch.object(launcher.subprocess, "run", side_effect=run), \
+         patch.object(launcher.time, "monotonic", clock.monotonic), \
+         patch.object(launcher.time, "sleep", clock.sleep):
+        try:
+            launcher.stage_weights(cfg, plan)
+        except SystemExit as exc:
+            code = exc.code
+        except KeyboardInterrupt:
+            code = "interrupted"
+    return procs, links, peak[0], code
+
+
+def _listed(args) -> list[str]:
+    return Path(args[args.index("--files-from") + 1]).read_bytes().decode().split("\0")[:-1]
+
+
+def test_one_stream_keeps_todays_commands_order_and_output(tmp_path, node, capsys):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    assert cfg.stage_streams == 1
+    plan = plan_staging(cfg, node["mounts"])
+    with patch.object(launcher.subprocess, "Popen", side_effect=AssertionError("ran concurrently")), \
+         patch.object(launcher.time, "monotonic", side_effect=itertools.count(0, 2.5)):
+        calls = _stage(cfg, plan, tmp_path)
+    stage, tmp_ergo, shm_ergo = tmp_path / "run" / "stage", f"{node['tmp']}/Ergo", f"{node['shm']}/Ergo"
+    assert calls == [
+        ["--files-from", str(stage / "0_Ergo.list"), str(ckpt), tmp_ergo],
+        ["--files-from", str(stage / "1_Ergo.list"), str(ckpt), shm_ergo],
+        [str(stage / "links" / "Ergo"), node["tmp"]],
+    ]
+    first, second = (c.nbytes / GB for c in plan.copies)
+    assert capsys.readouterr().err.splitlines() == [
+        f"Staging weights: {ckpt} -> {tmp_ergo} ({first:.1f} GB)",
+        f"Weight staging complete for {ckpt} -> {tmp_ergo} (2.5s).",
+        f"Staging weights: {ckpt} -> {shm_ergo} ({second:.1f} GB)",
+        f"Weight staging complete for {ckpt} -> {shm_ergo} (2.5s).",
+        f"Linking {len(plan.links[tmp_ergo])} shard(s) into {tmp_ergo}",
+        f"Weight staging complete for shard links in {tmp_ergo} (2.5s).",
+        "All weight staging complete.",
+    ]
+
+
+def test_streams_run_at_most_n_at_once_and_report_as_they_finish(tmp_path, node, capsys):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    cfg.stage_streams = 3
+    plan = plan_staging(cfg, node["mounts"])
+    procs, links, peak, code = _stage_in_streams(cfg, plan, tmp_path, durations=[30, 10, 20, 25, 5, 15])
+    assert code is None and peak == 3 and len(procs) == 6 and all(p.returncode == 0 for p in procs)
+    # A free stream is refilled at once, not when a whole wave is done.
+    assert [p.started for p in procs] == [0, 0, 0, 10, 20, 25]
+    # The parts are taken in turns from the two copies, so both dirs fill at once.
+    assert [p.args[-1] for p in procs] == [f"{node['tmp']}/Ergo", f"{node['shm']}/Ergo"] * 3
+    err = capsys.readouterr().err.splitlines()
+    finished = [line for line in err if line.startswith("Weight staging complete for ")]
+    # Reported in the order they finished: parts 1/3 to shm (t=10), 2/3 to tmp (20), ...
+    expected = [(1, 10, "shm"), (2, 20, "tmp"), (3, 5, "tmp"), (1, 30, "tmp"), (2, 25, "shm"), (3, 15, "shm")]
+    for line, (n, (part, secs, d)) in zip(finished, enumerate(expected, 1)):
+        label = f"{ckpt} -> {node[d]}/Ergo, part {part}/3"
+        assert line.startswith(f"Weight staging complete for {label} ({secs:.1f}s, ")
+        assert line.endswith(f" GB/s; {n}/6 done).")
+    total = sum(c.nbytes for c in plan.copies) / GB
+    assert f"Weight staging complete: {total:.1f} GB in 40.0s with 3 stream(s) ({total / 40:.2f} GB/s)." in err
+    assert err[-1] == "All weight staging complete."
+
+
+@pytest.mark.parametrize("dirs", [["tmp"], ["tmp", "shm"]])
+def test_each_part_lists_its_own_entries_once(tmp_path, node, dirs):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node[d] for d in dirs])
+    cfg.stage_streams = 4
+    plan = plan_staging(cfg, node["mounts"])
+    procs, _, _, code = _stage_in_streams(cfg, plan, tmp_path)
+    assert code is None and len(procs) == 4 * len(dirs)
+    listings = [p.args[p.args.index("--files-from") + 1] for p in procs]
+    assert len(set(listings)) == len(listings)  # one file per part
+    assert all(Path(f).parent == tmp_path / "run" / "stage" for f in listings)
+    for copy in plan.copies:
+        parts = [p for p in procs if p.args[-1] == copy.target]
+        assert all(p.args[-2] == str(ckpt) and _listed(p.args) for p in parts)  # never empty
+        assert sorted(e for p in parts for e in _listed(p.args)) == sorted(copy.entries)  # each entry once
+
+
+def test_links_are_staged_after_every_copy(tmp_path, node):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    cfg.stage_streams = 4
+    plan = plan_staging(cfg, node["mounts"])
+    procs, links, _, _ = _stage_in_streams(cfg, plan, tmp_path, durations=[40, 10, 10, 10, 10, 10, 10, 10])
+    ((when, args, codes),) = links
+    assert codes == [0] * 8 and when >= max(p.end for p in procs)
+    assert args == [str(tmp_path / "run" / "stage" / "links" / "Ergo"), node["tmp"]]
+
+
+def test_whole_tree_copy_is_one_stream_beside_the_split_ones(tmp_path, node):
+    tree, ckpt = make_hf_cache(tmp_path), make_ergo(tmp_path)
+    cfg = AegisConfig(hf_home=f"{node['tmp']}/hf_home", stage_dirs=[node["tmp"]], stage_streams=4, models=[
+        ModelConfig(model="openai/gpt-oss-20b", model_source=str(tree)),
+        ModelConfig(model="ergo", model_source=str(ckpt))])
+    plan = plan_staging(cfg, node["mounts"])
+    procs, _, peak, _ = _stage_in_streams(cfg, plan, tmp_path)
+    assert procs[0].args == [str(tree), f"{node['tmp']}/hf_home/hub"]  # whole, and in the first wave
+    assert [p.args[-1] for p in procs[1:]] == [f"{node['tmp']}/Ergo"] * 4 and peak == 4
+
+
+def test_failed_stream_stops_the_others_and_exits(tmp_path, node, capsys):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    cfg.stage_streams = 4
+    plan = plan_staging(cfg, node["mounts"])
+    procs, links, _, code = _stage_in_streams(cfg, plan, tmp_path, durations=[30, 5, 30, 30], codes=[0, 1])
+    assert code == 1
+    assert len(procs) == 4  # the other four parts never started
+    assert [p.terminated for p in procs] == [True, False, True, True]
+    assert all(p.returncode is not None for p in procs)  # none left running
+    assert links == []
+    err = capsys.readouterr().err
+    assert f"Weight staging failed for {ckpt} -> {node['shm']}/Ergo, part 1/4 (exit code 1 after 5.0s)." in err
+    assert "terminating 3 running broadcast(s); 4 not started." in err
+    assert "All weight staging complete." not in err
+
+
+def test_interrupt_stops_the_running_streams(tmp_path, node):
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    cfg.stage_streams = 2
+    plan = plan_staging(cfg, node["mounts"])
+    procs, links, _, code = _stage_in_streams(cfg, plan, tmp_path, interrupt_at=3)
+    assert code == "interrupted" and len(procs) == 2
+    assert all(p.terminated for p in procs) and links == []
+
+
+def test_broadcast_that_ignores_sigterm_is_killed():
+    clock = _Clock()
+    polite, stubborn = _Bcast(clock, [], 100), _Bcast(clock, [], 100, stubborn=True)
+    with patch.object(launcher.time, "monotonic", clock.monotonic):
+        launcher._stop_broadcasts([polite, stubborn])
+    assert polite.terminated and not polite.killed and polite.returncode == -15
+    assert stubborn.terminated and stubborn.killed and stubborn.returncode == -9

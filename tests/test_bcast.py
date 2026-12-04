@@ -1,5 +1,7 @@
 """tools/bcast.c run for real, as a one-rank MPI job (needs mpicc; skipped otherwise)."""
 import filecmp
+import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -110,3 +112,35 @@ def test_tar_exit_status_1_fails_the_broadcast(bcast, tmp_path):
     run = _login_shell(f"PATH='{stubs}':$PATH {quoted}")
     assert run.returncode != 0
     assert "tar error" in run.stderr
+
+
+def test_concurrent_listed_copies_into_one_dir(bcast, tmp_path):
+    # stage_streams splits a copy into parts broadcast at once into the same
+    # target dir: each bcast creates it (mkdir -p, so EEXIST is fine) and its
+    # tar extracts only its own top-level entries.
+    ckpt = _checkpoint(tmp_path)
+    for i in range(3, 9):
+        (ckpt / f"model-0000{i}-of-00008.safetensors").write_bytes(bytes([i]) * 50_000 * i)
+    (ckpt / "alias.json").symlink_to("config.json")
+    names = sorted(os.listdir(ckpt))
+    target = tmp_path / "node tmp" / "Ckpt v2"  # does not exist yet
+    launches = ""
+    for j in range(4):
+        listing = tmp_path / f"{j}_Ckpt v2.list"
+        listing.write_bytes(b"".join(os.fsencode(n) + b"\0" for n in names[j::4]))
+        cmd = shlex.join([str(bcast), "--files-from", str(listing), str(ckpt), str(target)])
+        launches += f"{cmd} & pids+=($!); "
+    run = _login_shell(f'pids=(); {launches}rc=0; for p in "${{pids[@]}}"; do wait "$p" || rc=1; done; exit $rc')
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.count("bcast: Transferred") == 4
+    for root, dirs, files in os.walk(ckpt):
+        for name in dirs + files:
+            src = Path(root) / name
+            dst = target / src.relative_to(ckpt)
+            if src.is_symlink():
+                assert os.readlink(dst) == os.readlink(src)
+            elif src.is_file():
+                assert filecmp.cmp(src, dst, shallow=False), dst
+            else:
+                assert dst.is_dir() and not dst.is_symlink()
+    assert sorted(os.listdir(target)) == names
