@@ -11,6 +11,7 @@ import tempfile
 import time
 import urllib.request
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -251,78 +252,101 @@ def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float |
     return total_elapsed
 
 
+_PROBE_TIMEOUT = 5   # seconds per /health request
+_PROBE_THREADS = 32  # concurrent probes per cycle
+
+
+def _probe(opener, endpoint: tuple[str, int]) -> bool:
+    """True if the instance's /health answers 200."""
+    node, port = endpoint
+    try:
+        with opener.open(f"http://{node}:{port}/health", timeout=_PROBE_TIMEOUT) as resp:
+            return resp.status == 200
+    except (urllib.error.URLError, OSError) as exc:
+        _vlog(f"  {node}:{port} not ready: {getattr(exc, 'reason', exc)}")
+        return False
+
+
 def _wait_for_instances(
     endpoints: list[tuple[str, int]],
     poll_interval: int = 10,
     timeout: int | list[int] = 600,
     procs: list | None = None,
+    started: list[float] | None = None,
 ) -> list[tuple[str, int]]:
     """Poll /health on each instance until each is healthy, failed or timed out.
 
-    timeout is in seconds: one value, or one per endpoint. procs holds each
-    endpoint's mpiexec process; an instance whose process exits is failed
-    at once instead of being polled until its timeout, so a broken launch
-    ends in minutes. Processes stay watched until every instance is
-    settled, so one that exits after becoming healthy is failed too.
+    timeout is in seconds: one value, or one per endpoint, counted from that
+    instance's own start (started: its launch time on time.monotonic(),
+    default now). Each cycle probes the pending endpoints concurrently, then
+    settles them, so a slow probe cannot use up another endpoint's time and
+    an instance is never timed out without a probe in that cycle. procs holds
+    each endpoint's mpiexec process: an instance whose process exits is
+    failed at once, also after becoming healthy, so it is not returned.
     Returns the endpoints that became healthy and are still running.
     """
     # Bypass http_proxy env vars — health checks target internal compute nodes.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    timeouts = timeout if isinstance(timeout, list) else [timeout] * len(endpoints)
-    procs = procs if procs is not None else [None] * len(endpoints)
+    count = len(endpoints)
+    timeouts = timeout if isinstance(timeout, list) else [timeout] * count
+    procs = procs if procs is not None else [None] * count
+    start = time.monotonic()
+    started = started if started is not None else [start] * count
+    deadlines = [s + t for s, t in zip(started, timeouts)]
     ready_times: dict[tuple[str, int], float] = {}
     failed: dict[tuple[str, int], str] = {}
-    start = time.monotonic()
+
+    def exited(i: int) -> bool:
+        return procs[i] is not None and procs[i].poll() is not None
+
     cycle = 0
+    with ThreadPoolExecutor(max_workers=max(1, min(_PROBE_THREADS, count))) as pool:
+        while True:
+            cycle += 1
+            pending = []
+            for i, endpoint in enumerate(endpoints):
+                if endpoint in failed:
+                    continue
+                node, port = endpoint
+                if exited(i):
+                    code = procs[i].returncode
+                    if endpoint in ready_times:  # healthy, then died while others were starting
+                        del ready_times[endpoint]
+                        failed[endpoint] = f"exited (code {code}) after becoming healthy"
+                        print(f"Instance {node}:{port} exited with code {code} after becoming healthy",
+                              file=sys.stderr)
+                    else:
+                        failed[endpoint] = f"exited (code {code})"
+                        print(f"Instance {node}:{port} exited with code {code} before becoming healthy",
+                              file=sys.stderr)
+                elif endpoint not in ready_times:
+                    pending.append(i)
 
-    while True:
-        cycle += 1
-        for endpoint, limit, proc in zip(endpoints, timeouts, procs):
-            if endpoint in failed:
-                continue
-            node, port = endpoint
-            elapsed = time.monotonic() - start
-            exited = proc is not None and proc.poll() is not None
-            if endpoint in ready_times:
-                if exited:  # healthy, then died while others were starting
-                    del ready_times[endpoint]
-                    failed[endpoint] = f"exited (code {proc.returncode}) after becoming healthy"
-                    print(f"Instance {node}:{port} exited with code {proc.returncode} "
-                          "after becoming healthy", file=sys.stderr)
-                continue
-            if exited:
-                failed[endpoint] = f"exited (code {proc.returncode})"
-                print(f"Instance {node}:{port} exited with code {proc.returncode} "
-                      "before becoming healthy", file=sys.stderr)
-                continue
-            if elapsed > limit:
-                failed[endpoint] = f"timed out after {limit}s"
-                print(f"Instance {node}:{port} not healthy after {limit}s", file=sys.stderr)
-                continue
-            url = f"http://{node}:{port}/health"
-            try:
-                with opener.open(url, timeout=5) as resp:
-                    if resp.status == 200:
-                        ready_times[endpoint] = elapsed
-                        print(
-                            f"Instance {node}:{port} ready in {elapsed:.1f}s "
-                            f"({len(ready_times)}/{len(endpoints)})",
-                            file=sys.stderr,
-                        )
-            except (urllib.error.URLError, OSError) as exc:
-                reason = getattr(exc, "reason", exc)
-                _vlog(f"  [poll {cycle}] {node}:{port} not ready: {reason}")
+            results = list(pool.map(lambda i: _probe(opener, endpoints[i]), pending))
+            now = time.monotonic()
+            for i, ok in zip(pending, results):
+                endpoint = endpoints[i]
+                node, port = endpoint
+                if ok:
+                    ready_times[endpoint] = now - started[i]
+                    print(
+                        f"Instance {node}:{port} ready in {ready_times[endpoint]:.1f}s "
+                        f"({len(ready_times)}/{count})",
+                        file=sys.stderr,
+                    )
+                elif now > deadlines[i]:
+                    failed[endpoint] = f"timed out after {timeouts[i]}s"
+                    print(f"Instance {node}:{port} not healthy after {timeouts[i]}s", file=sys.stderr)
 
-        pending = len(endpoints) - len(ready_times) - len(failed)
-        if not pending:
-            break
-        elapsed_total = time.monotonic() - start
-        print(
-            f"[poll {cycle}] {len(ready_times)}/{len(endpoints)} ready, {len(failed)} failed, "
-            f"{pending} pending ({elapsed_total:.0f}s elapsed)",
-            file=sys.stderr,
-        )
-        time.sleep(poll_interval)
+            remaining = count - len(ready_times) - len(failed)
+            if not remaining:
+                break
+            print(
+                f"[poll {cycle}] {len(ready_times)}/{count} ready, {len(failed)} failed, "
+                f"{remaining} pending ({now - start:.0f}s elapsed)",
+                file=sys.stderr,
+            )
+            time.sleep(poll_interval)
 
     if ready_times:
         print("Instance startup times:", file=sys.stderr)
@@ -538,6 +562,7 @@ def launch_instances(
     endpoints = []
     endpoint_models: dict[tuple[str, int], str] = {}
     procs = []
+    started = []  # each instance's launch time, for its own startup deadline
     timeouts = []
     master_port = _master_port(config)
 
@@ -599,6 +624,7 @@ def launch_instances(
 
         _vlog(f"  [mpiexec] {shlex.join(mpi_cmd)}")
         procs.append(_popen_with_retry(mpi_cmd))
+        started.append(time.monotonic())
 
     total_instances = len(endpoints)
     t_wait_start = time.monotonic()
@@ -621,7 +647,7 @@ def launch_instances(
     with open(registry_file, "w") as f:
         f.write(registry_url + "\n")
 
-    healthy = _wait_for_instances(endpoints, timeout=timeouts, procs=procs)
+    healthy = _wait_for_instances(endpoints, timeout=timeouts, procs=procs, started=started)
 
     if not healthy:
         # Fail fast: stop what was started so the job (or allocation) is freed

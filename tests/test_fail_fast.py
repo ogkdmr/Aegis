@@ -75,8 +75,14 @@ def test_per_instance_timeouts():
 
 
 def test_timeout_still_applies_without_procs():
-    healthy, sleeps = _wait([(NODE, 8000)], ok=set(), timeout=30)
-    assert healthy == [] and 0 < sleeps < 30
+    # Probes at t=0, 10, 20, 30 and 40 s; the instance times out after the
+    # probe at 40 s, the first one past its 30 s deadline.
+    clock = {"now": 0.0}
+    with patch.object(launcher.urllib.request, "build_opener", return_value=_health(set())), \
+         patch.object(launcher.time, "sleep", side_effect=lambda s: clock.update(now=clock["now"] + s)) as sleep, \
+         patch.object(launcher.time, "monotonic", lambda: clock["now"]):
+        healthy = launcher._wait_for_instances([(NODE, 8000)], poll_interval=10, timeout=30)
+    assert healthy == [] and sleep.call_count == 4
 
 
 def _launch_nothing_healthy(tmp_path, monkeypatch, cfg):
@@ -262,3 +268,59 @@ def test_instances_that_did_not_come_up_are_stopped_and_deregistered(tmp_path, m
     registered = [[a for a in call.args[0] if a.startswith("vllm-")] for call in popen.call_args_list]
     assert registered == [[f"vllm-{n}-8000:{n}:8000:m" for n in nodes], [f"vllm-{nodes[0]}-8000:{nodes[0]}:8000:m"]]
     assert (tmp_path / "run" / "aegis_endpoints.txt").read_text() == f"{nodes[0]}:8000\n"
+
+
+class _ManualClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_slow_probe_does_not_time_out_a_healthy_instance():
+    # Copilot review on PR #7: probes ran one after another against a shared
+    # deadline, so a slow first probe used up the second endpoint's timeout
+    # and the healthy second instance was failed without being probed.
+    clock = _ManualClock()
+
+    def open_(url, timeout):
+        if ":8000/" in url:
+            clock.now += 10  # the first endpoint hangs for 10 s
+            raise urllib.error.URLError("timed out")
+        resp = MagicMock(status=200)
+        resp.__enter__.return_value = resp
+        return resp
+
+    opener = MagicMock()
+    opener.open.side_effect = open_
+    eps = [(NODE, 8000), (NODE, 8001)]
+    with patch.object(launcher.urllib.request, "build_opener", return_value=opener), \
+         patch.object(launcher.time, "sleep", side_effect=lambda s: setattr(clock, "now", clock.now + s)), \
+         patch.object(launcher.time, "monotonic", clock):
+        healthy = launcher._wait_for_instances(eps, timeout=[30, 5], procs=[_proc(None), _proc(None)])
+    assert (NODE, 8001) in healthy
+
+
+def test_each_instance_gets_its_own_deadline_from_its_own_start():
+    # An instance launched late gets its whole timeout, counted from its launch.
+    clock = _ManualClock()
+    clock.now = 100.0
+    calls = {"n": 0}
+
+    def open_(url, timeout):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise urllib.error.URLError("refused")
+        resp = MagicMock(status=200)
+        resp.__enter__.return_value = resp
+        return resp
+
+    opener = MagicMock()
+    opener.open.side_effect = open_
+    with patch.object(launcher.urllib.request, "build_opener", return_value=opener), \
+         patch.object(launcher.time, "sleep", side_effect=lambda s: setattr(clock, "now", clock.now + s)), \
+         patch.object(launcher.time, "monotonic", clock):
+        healthy = launcher._wait_for_instances([(NODE, 8000)], poll_interval=10, timeout=[25],
+                                               procs=[_proc(None)], started=[95.0])
+    assert healthy == [(NODE, 8000)]  # ready at t=120, within 95 + 25
