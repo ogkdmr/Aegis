@@ -9,6 +9,7 @@ The following models have been tested with Aegis on Aurora.
 | Llama 3.1 8B Instruct | 8B | 1 | up to 1024 | 1024 | Aurora |
 | Llama 3.3 70B Instruct | 70B | 8 | up to 1024 | 1024 | Aurora |
 | OpenAI gpt-oss-120b | 120B | 8 | up to 1024 | 1024 | Aurora |
+| Amazon Ergo (MXFP4) | 1.1T MoE (55B active) | 4 (x PP 3) | pending | pending | Aurora |
 
 ## Model Details
 
@@ -54,6 +55,14 @@ model: OpenAI/gpt-oss-120b
 instances: 1024
 tensor_parallel_size: 8
 ```
+
+### Amazon Ergo
+
+- **Model**: Amazon Ergo, a 1.1T-parameter MoE (55B active) in MXFP4; a 626 GB plain checkpoint directory (65 safetensors shards), served as `ergo`
+- **Layout**: TP=4 x PP=3 = 12 tiles, one instance per node; TP=4 x PP=6 spans two nodes
+- **Requires**: the out-of-tree vLLM plugin from [Ergo-Aurora-Deploy](https://github.com/ogkdmr/Ergo-Aurora-Deploy) on `PYTHONPATH`, `frameworks/2026.1.0`, and `stage_dirs: [/tmp, /dev/shm]` (the checkpoint exceeds one 504G tmpfs)
+- **Status**: the serving recipe passed chat, Responses and Messages API probes and headless agent tool tasks on one node (healthy after 560 s loading from Lustre). The Aegis launch path is not yet validated on Aurora.
+- **Config**: `configs/ergo.yaml`, `configs/ergo_2node.yaml`
 
 ## Scalability
 

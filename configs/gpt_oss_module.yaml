@@ -1,0 +1,23 @@
+# gpt-oss-120b on the current Aurora stack: 3 TP=4 instances per node (tiles
+# 0-3, 4-7, 8-11 on ports 8000-8002), from the pinned frameworks module, with
+# the Hugging Face cache tree staged to /tmp/hf_home/hub.
+#
+#   aegis submit --config configs/gpt_oss_module.yaml --wait
+account: ModCon
+queue: debug
+walltime: "00:30:00"
+filesystems: flare:home
+frameworks_module: frameworks/2026.1.0
+startup_timeout: 1200
+
+models:
+  - model: openai/gpt-oss-120b
+    instances: 3
+    tensor_parallel_size: 4
+    model_source: /flare/datasets/model-weights/hub/models--openai--gpt-oss-120b
+    extra_vllm_args:
+      - --max-model-len
+      - "131072"
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - openai

@@ -11,7 +11,8 @@ Planned development for Aegis.
 ## Additional Models
 
 - Expand tested model list beyond Llama 3 and gpt-oss-120b
-- Test and document multi-node configurations for models exceeding single-node GPU memory
+- Validate multi-node instances (pipeline parallelism over 2+ nodes with vLLM's multiprocessing backend) on Aurora; implemented, see `configs/ergo_2node.yaml`
+- Stage only the shards each node's pipeline stages need for multi-node instances (about half the checkpoint per node for two nodes)
 - Add support for quantized model variants
 
 ## Larger Scale Testing

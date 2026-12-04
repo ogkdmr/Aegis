@@ -1,3 +1,16 @@
+{#- Per-model settings. Unset values reproduce the original launch line.
+    The launcher passes model, serve_path, hub_cache, dtype, apptainer_path,
+    conda_archive, extra_vllm_args and env values already shell-quoted, and
+    hf_home escaped for its double quotes. -#}
+{%- set dtype = dtype | default("bfloat16") -%}
+{%- set enforce_eager = enforce_eager | default(true) -%}
+{%- set trust_remote_code = trust_remote_code | default(true) -%}
+{%- set pipeline_parallel_size = pipeline_parallel_size | default(1) -%}
+{%- set prewarm = prewarm | default(["harmony"]) -%}
+{%- set env = env | default({}) -%}
+{%- set nnodes = nnodes | default(1) -%}
+{%- set numactl = "numactl --cpunodebind=0 --membind=0 " if (numa | default("socket0")) == "socket0" else "" -%}
+{%- set container = "apptainer exec " ~ (apptainer_path | default("/tmp/" ~ apptainer_image.split('/')[-1])) ~ " " if apptainer_image else "" -%}
 #!/bin/bash -l
 
 export PYTHONNOUSERSITE=1
@@ -20,7 +33,7 @@ module load hdf5
   flock 9
   if [ ! -f /tmp/conda_env/.setup_complete ]; then
     mkdir -p /tmp/conda_env
-    tar -xzf /tmp/{{ conda_env.split('/')[-1] }} -C /tmp/conda_env
+    tar -xzf {{ conda_archive | default("/tmp/" ~ conda_env.split('/')[-1]) }} -C /tmp/conda_env
     /tmp/conda_env/bin/conda-unpack
     touch /tmp/conda_env/.setup_complete
   fi
@@ -28,10 +41,15 @@ module load hdf5
 set --
 source /tmp/conda_env/bin/activate
 export LD_LIBRARY_PATH=/tmp/conda_env/lib/python3.12/site-packages/intel_extension_for_pytorch/lib:/tmp/conda_env/lib:/tmp/conda_env/lib/python3.12/site-packages/torch/lib:${LD_LIBRARY_PATH}:/usr/lib64
+{%- elif frameworks_module %}
+module load {{ frameworks_module }} || { echo "Error: cannot load module {{ frameworks_module }}" >&2; exit 1; }
+{%- endif %}
+{%- if conda_env or frameworks_module %}
 export ZE_FLAT_DEVICE_HIERARCHY=FLAT
 unset ONEAPI_DEVICE_SELECTOR
 {% if ze_affinity_mask %}export ZE_AFFINITY_MASK="{{ ze_affinity_mask }}"
 {% endif %}
+{%- if "harmony" in prewarm %}
 # Pre-warm harmony/tiktoken encoding cache (serialized per node) so that
 # concurrent vllm workers never race to write the same vocab file.
 export TIKTOKEN_CACHE_DIR=/tmp/tiktoken_cache
@@ -45,18 +63,29 @@ load_harmony_encoding(HarmonyEncodingName.HARMONY_GPT_OSS)
 " && touch /tmp/tiktoken_cache/.prewarm_complete
   fi
 ) 200>/tmp/tiktoken_prewarm.lock
+{%- endif %}
 export CCL_PROCESS_LAUNCHER=None
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export FI_MR_CACHE_MONITOR=userfaultfd
 export TOKENIZERS_PARALLELISM=false
-export OCL_ICD_SO="/opt/aurora/25.190.0/oneapi/2025.2/lib/libintelocl.so"
-export OCL_ICD_FILENAMES="/opt/aurora/25.190.0/oneapi/2025.2/lib/libintelocl.so"
+{%- endif %}
+{%- if conda_env %}
+# CPU OpenCL runtime of the loaded oneAPI (no hard-coded stack version).
+if [ -n "${CMPLR_ROOT:-}" ]; then
+    export OCL_ICD_SO="${CMPLR_ROOT}/lib/libintelocl.so"
+    export OCL_ICD_FILENAMES="${CMPLR_ROOT}/lib/libintelocl.so"
+fi
 export VLLM_DISABLE_SINKS=1
 export VLLM_CACHE_ROOT="/tmp/hf_home/vllm_cache"
 export HF_DATASETS_CACHE="/tmp/hf_home"
 export HF_MODULES_CACHE="/tmp/hf_home"
 export HF_HUB_OFFLINE=1
-{% elif apptainer_image %}
+{% elif frameworks_module %}
+# One vLLM cache per instance: co-located instances must not share it.
+export VLLM_CACHE_ROOT="/tmp/vllm_cache_{{ port }}"
+{% if hf_hub_offline %}export HF_HUB_OFFLINE=1
+{% endif %}
+{%- elif apptainer_image %}
 module load apptainer
 {% else %}
 module load frameworks
@@ -69,19 +98,68 @@ if [ -z "${HF_TOKEN:-}" ]; then
     echo "Warning: HF_TOKEN not set. Gated models will fail to load." >&2
 fi
 export HF_HOME="{{ hf_home }}"
-
-{% if apptainer_image -%}
-numactl --cpunodebind=0 --membind=0 apptainer exec /tmp/{{ apptainer_image.split('/')[-1] }} vllm serve {{ model }} \
-{% else -%}
-numactl --cpunodebind=0 --membind=0 vllm serve {{ model }} \
+{%- if hub_cache %}
+export HF_HUB_CACHE={{ hub_cache }}
 {%- endif %}
-    --dtype bfloat16 \
-    --tensor-parallel-size {{ tensor_parallel_size }} \
-    --port {{ port }} \
-    --enforce-eager \
-    --distributed-executor-backend mp \
-    --trust-remote-code \
-{% for arg in extra_vllm_args %}    {{ arg }} \
-{% endfor %}
+{%- for name, value in env.items() %}
+export {{ name }}={{ value }}
+{%- endfor %}
+{%- if nnodes > 1 %}
 
+# Multi-node instance: node 0 serves the API, the other nodes run headless
+# workers. Each node finds its rank by matching its hostname to the group.
+case "$(hostname -s)" in
+{%- for host in group_hosts %}
+    {{ host }}) NODE_RANK={{ loop.index0 }} ;;
+{%- endfor %}
+    *) echo "Error: $(hostname -s) is not a node of this instance ({{ group_hosts | join(' ') }})" >&2; exit 1 ;;
+esac
+MASTER_ADDR=$(getent hosts {{ group_hosts[0] }}.hsn.cm.aurora.alcf.anl.gov | awk '{ print $1 }' | tr ' ' '\n' | sort | head -n 1)
+if [ -z "$MASTER_ADDR" ]; then
+    echo "Error: cannot resolve the HSN address of {{ group_hosts[0] }}" >&2
+    exit 1
+fi
+HEADLESS=""
+if [ "$NODE_RANK" -gt 0 ]; then
+    HEADLESS="--headless"
+fi
+{%- endif %}
+
+{% block command %}{{ numactl }}{{ container }}vllm serve {{ serve_path or model }} \
+{%- if serve_path %}
+    --served-model-name {{ model }} \
+{%- endif %}
+{%- if dtype %}
+    --dtype {{ dtype }} \
+{%- endif %}
+    --tensor-parallel-size {{ tensor_parallel_size }} \
+{%- if pipeline_parallel_size > 1 %}
+    --pipeline-parallel-size {{ pipeline_parallel_size }} \
+{%- endif %}
+    --port {{ port }} \
+{%- if enforce_eager %}
+    --enforce-eager \
+{%- endif %}
+    --distributed-executor-backend mp \
+{%- if trust_remote_code %}
+    --trust-remote-code \
+{%- endif %}
+{%- if nnodes > 1 %}
+    --nnodes {{ nnodes }} \
+    --node-rank "$NODE_RANK" \
+    --master-addr "$MASTER_ADDR" \
+    --master-port {{ master_port }} $HEADLESS \
+{%- endif %}
+{%- for arg in extra_vllm_args %}
+    {{ arg }} \
+{%- endfor %}
+
+
+{% if nnodes > 1 -%}
+# vLLM does not exit on its own while serving. Exit non-zero so mpiexec
+# (--abort-on-failure, its default) also stops this instance's other nodes.
+exit 1
+{% else -%}
 exit 0
+{% endif -%}
+{% endblock -%}

@@ -47,12 +47,15 @@ aegis submit --config config.yaml --remote user@aurora.alcf.anl.gov --wait
 
 ### Common flags (shared with `launch`)
 
+Model-level flags (`--model`, `--instances`, `--tensor-parallel-size`, `--pipeline-parallel-size`, `--model-source`, `--download-weights`, `--extra-vllm-args`) replace those settings of the config's model entry, e.g. `--config configs/ergo.yaml --pipeline-parallel-size 6` turns the one-node Ergo instance into a two-node one. With several models in the config they are rejected, since one value cannot fit every model; set them per entry in the `models` list instead.
+
 | Flag | Type | Description |
 |------|------|-------------|
 | `--config` | `str` | Path to YAML config file |
 | `--model` | `str` | HuggingFace model name |
 | `--instances` | `int` | Number of vLLM instances to launch |
-| `--tensor-parallel-size` | `int` | Number of GPUs per instance |
+| `--tensor-parallel-size` | `int` | Tensor-parallel size (GPU tiles per pipeline stage) |
+| `--pipeline-parallel-size` | `int` | Pipeline-parallel size; an instance uses TP x PP tiles |
 | `--port-start` | `int` | Base port for each node (incremented for additional instances on the same node) |
 | `--hf-home` | `str` | Path to model weights |
 | `--hf-token` | `str` | HuggingFace token |
@@ -65,6 +68,8 @@ aegis submit --config config.yaml --remote user@aurora.alcf.anl.gov --wait
 | `--extra-vllm-args` | `str...` | Additional arguments passed to `vllm serve` |
 | `--registry-port` | `int` | Port for the service registry HTTP API (default: 8471) |
 | `--conda-env` | `str` | Path to a conda-pack tarball to distribute and activate on all nodes |
+| `--frameworks-module` | `str` | Pinned module providing vLLM (e.g. `frameworks/2026.1.0`), loaded on every node instead of a conda pack |
+| `--apptainer-image` | `str` | Path to an Apptainer image to distribute and run vLLM from |
 | `--startup-timeout` | `int` | Seconds to wait for instances to become healthy (default: 600) |
 | `--endpoints-file` | `str` | Output path for the endpoints file (default: `aegis_endpoints.txt`) |
 
@@ -76,11 +81,21 @@ Launch vLLM instances inside an existing PBS allocation. Stages model weights an
 aegis launch --config config.yaml
 ```
 
+`aegis launch` runs these steps, stopping at the first failure:
+
+1. Download weights that are missing (see `download_weights`).
+2. Plan the weight staging and check node capacity (free space per mount, and memory for RAM-backed mounts); see [Weight staging](configuration.md#weight-staging).
+3. Stage the conda pack or Apptainer image, if any.
+4. Preflight on the first node: record the module list and `/opt/aurora`, import torch and vLLM, register vLLM's plugins as vLLM does at startup, count the XPU tiles. The script and log stay in the run directory.
+5. Broadcast the model weights.
+6. Start every instance and wait for `/health`. An instance whose `mpiexec` exits is failed at once; if none becomes healthy, Aegis stops the instances and exits 1. Instance scripts and their logs (`logs/<script>.<host>.out/.err`) stay in the run directory.
+
 ### Launch-specific flags
 
 | Flag | Description |
 |------|-------------|
-| `--skip-staging` | Skip conda env and weight staging (use when already staged) |
+| `--skip-staging` | Skip conda env and weight staging, and the capacity check (use when already staged) |
+| `--skip-preflight` | Skip the one-node environment check |
 
 All [common flags](#common-flags-shared-with-launch) listed above are also available.
 
@@ -168,6 +183,7 @@ aegis bench --model meta-llama/Llama-3.3-70B-Instruct
 | `--endpoints-file` | `str` | `aegis_endpoints.txt` | Path to endpoints file |
 | `--output` | `str` | stdout | Path to write CSV results |
 | `--conda-env` | `str` | | Path to staged conda environment directory |
+| `--frameworks-module` | `str` | `frameworks` | Module providing vLLM for the benchmark clients (set by the PBS script in module mode) |
 | `--registry-url` | `str` | | Full registry URL (e.g. `http://node01:8471`); overrides `--registry-host`/`--registry-port` |
 | `--registry-host` | `str` | `localhost` | Registry server host (use to discover endpoints from registry instead of file) |
 | `--registry-port` | `int` | `8471` | Registry server port |

@@ -11,9 +11,18 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .config import AegisConfig, load_config, merge_cli_args, _normalize_models
-from .launcher import launch_instances, stage_conda_env, stage_apptainer_image, stage_weights, set_verbose as _launcher_set_verbose
+from .config import AegisConfig, load_config, merge_cli_args, validate_config, _normalize_models
+from .launcher import (
+    download_missing_weights,
+    launch_instances,
+    preflight_env,
+    stage_apptainer_image,
+    stage_conda_env,
+    stage_weights,
+    set_verbose as _launcher_set_verbose,
+)
 from .registry import ServiceRegistryClient, ServiceStatus
+from .staging import StagingError, check_capacity, plan_staging
 from .scheduler import (
     SSHConnection,
     generate_pbs_script,
@@ -33,6 +42,10 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--tensor-parallel-size", type=int, dest="tensor_parallel_size",
         help="Number of GPUs per instance",
+    )
+    parser.add_argument(
+        "--pipeline-parallel-size", type=int, dest="pipeline_parallel_size",
+        help="Pipeline stages per instance (tiles per instance = TP x PP)",
     )
     parser.add_argument(
         "--port-start", type=int, dest="port_start",
@@ -66,6 +79,10 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         help="Path to a conda-pack tarball to distribute and activate on all nodes",
     )
     parser.add_argument(
+        "--frameworks-module", type=str, dest="frameworks_module",
+        help="Pinned module providing vLLM (e.g. frameworks/2026.1.0), loaded on every node",
+    )
+    parser.add_argument(
         "--apptainer-image", type=str, dest="apptainer_image",
         help="Path to an Apptainer image to distribute and use for vllm commands",
     )
@@ -85,12 +102,20 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
 
 def _build_config(args) -> AegisConfig:
     """Build an AegisConfig from a config file + CLI overrides."""
-    if args.config:
-        config = load_config(args.config)
-    else:
-        config = AegisConfig()
-    merge_cli_args(config, args)
-    _normalize_models(config)
+    try:
+        if args.config:
+            # Validated below, once the CLI flags are merged in.
+            config = load_config(args.config, validate=False)
+        else:
+            config = AegisConfig()
+        merge_cli_args(config, args)
+        _normalize_models(config)
+        if any(not m.model for m in config.models):
+            raise ValueError("a model needs a name: pass --model or set model: in the config")
+        validate_config(config)
+    except ValueError as exc:
+        print(f"Error: invalid configuration: {exc}", file=sys.stderr)
+        sys.exit(1)
     return config
 
 
@@ -112,8 +137,13 @@ def _check_gated_models(config: AegisConfig) -> None:
         return  # can't check without the library; let it fail later
 
     for m in config.models:
+        # Gating matters only for downloads. A model served from a local checkpoint or
+        # cache (e.g. the served name "ergo") is not a Hub repo, and compute nodes have
+        # no direct internet, where an unbounded Hub query hung for minutes.
+        if m.model_source and os.path.exists(m.model_source):
+            continue
         try:
-            info = model_info(m.model)
+            info = model_info(m.model, timeout=10)
             if getattr(info, "gated", False):
                 print(
                     f"Error: Model '{m.model}' is gated and requires authentication.\n"
@@ -162,8 +192,9 @@ def cmd_submit(args) -> None:
         print(script)
         return
 
-    # Forward HF_TOKEN from the environment to the PBS job if not in config
-    hf_token = None if config.hf_token else os.environ.get("HF_TOKEN")
+    # The token (from config or $HF_TOKEN) reaches the job only through its
+    # environment (qsub -v HF_TOKEN); it is never written into generated files.
+    hf_token = _resolve_hf_token(config)
 
     ssh = None
     if args.remote:
@@ -185,6 +216,11 @@ def cmd_submit(args) -> None:
 
 def cmd_launch(args) -> None:
     """Run inside an existing allocation: stage weights and launch vLLM instances."""
+    if shutil.which("mpiexec") is None:
+        print("Error: mpiexec not found on PATH. aegis launch starts instances with mpiexec "
+              "(PALS); run it from a login shell inside the job (bash -l), or `module load` "
+              "the Aurora environment (e.g. cray-pals, or frameworks) first.", file=sys.stderr)
+        sys.exit(1)
     config = _build_config(args)
 
     if not config.models:
@@ -194,19 +230,33 @@ def cmd_launch(args) -> None:
     _check_gated_models(config)
 
     staging_times: dict[str, float] = {}
-    if not args.skip_staging:
-        t = stage_conda_env(config)
-        if t is not None:
-            staging_times["conda_env"] = t
-        t = stage_apptainer_image(config)
-        if t is not None:
-            staging_times["apptainer_image"] = t
-        t = stage_weights(config)
-        if t is not None:
-            staging_times["weights"] = t
-    else:
-        print("Skipping conda env and weight staging (--skip-staging)", file=sys.stderr)
-    launch_instances(config, staging_times=staging_times or None)
+    try:
+        if not args.skip_staging:
+            download_missing_weights(config)
+            # Plan and check capacity before copying anything (fail fast).
+            plan = plan_staging(config)
+            print("Staging plan (per node):", file=sys.stderr)
+            for line in check_capacity(plan, config):
+                print(f"  {line}", file=sys.stderr)
+            t = stage_conda_env(config)
+            if t is not None:
+                staging_times["conda_env"] = t
+            t = stage_apptainer_image(config)
+            if t is not None:
+                staging_times["apptainer_image"] = t
+        else:
+            print("Skipping conda env and weight staging (--skip-staging)", file=sys.stderr)
+        # Check the environment on one node before spending time on weights.
+        if not args.skip_preflight:
+            preflight_env(config)
+        if not args.skip_staging:
+            t = stage_weights(config, plan)
+            if t is not None:
+                staging_times["weights"] = t
+        launch_instances(config, staging_times=staging_times or None)
+    except StagingError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -364,8 +414,9 @@ def cmd_bench(args) -> None:
         host, port = ep.rsplit(":", 1)
         hosts_by_port.setdefault(port, []).append(host)
 
-    # Forward HF_TOKEN to mpiexec ranks if set in the environment
-    hf_token = os.environ.get("HF_TOKEN")
+    # HF_TOKEN, if set, reaches every rank through mpiexec's default --genvall
+    # (PALS exports this process's whole environment). Never put its value on a
+    # command line: argv is visible in ps, PALS logs and --verbose output.
 
     # Build mpiexec command: SPMD per port group, MPMD across groups
     # Write each group's hosts to a temp hostfile (one host per line) to avoid
@@ -396,26 +447,23 @@ def cmd_bench(args) -> None:
         # Append --result-filename unquoted so ${PMIX_RANK} expands in the shell,
         # giving each rank a unique output file even within an SPMD group.
         cmd_str = shlex.join(vllm_args) + " --result-filename rank_${PMIX_RANK}.json"
+        # Paths are shell-quoted: rank_cmd is a second, inner shell command.
         if args.conda_env:
-            env_export = f"export HF_TOKEN={shlex.quote(hf_token)}" if hf_token else ""
-            activate = f"source {args.conda_env}/bin/activate"
-            parts = [p for p in [activate, env_export, "export HF_HUB_OFFLINE=1", cmd_str] if p]
+            activate = f"source {shlex.quote(args.conda_env.rstrip('/') + '/bin/activate')}"
+            parts = [activate, "export HF_HUB_OFFLINE=1", cmd_str]
             rank_cmd = ["bash", "-c", " && ".join(parts)]
         elif args.apptainer_image:
-            image_basename = os.path.basename(args.apptainer_image)
-            env_export = f"export HF_TOKEN={shlex.quote(hf_token)}" if hf_token else ""
-            apptainer_cmd = f"apptainer exec /tmp/{image_basename} {cmd_str}"
-            parts = [p for p in [env_export, "export HF_HUB_OFFLINE=1", apptainer_cmd] if p]
+            image_basename = os.path.basename(args.apptainer_image.rstrip("/"))
+            apptainer_cmd = f"apptainer exec {shlex.quote('/tmp/' + image_basename)} {cmd_str}"
+            parts = ["export HF_HUB_OFFLINE=1", apptainer_cmd]
             rank_cmd = ["bash", "-c", " && ".join(parts)]
         else:
-            env_export = f"export HF_TOKEN={shlex.quote(hf_token)}" if hf_token else ""
-            parts = [p for p in ["module load frameworks", env_export, "export HF_HUB_OFFLINE=1", cmd_str] if p]
+            module = f"module load {shlex.quote(args.frameworks_module or 'frameworks')}"
+            parts = [module, "export HF_HUB_OFFLINE=1", cmd_str]
             rank_cmd = ["bash", "-l", "-c", " && ".join(parts)]
-        env_flags = ["-env", "HF_TOKEN", hf_token] if hf_token else []
         mpi_cmd.extend([
             "-n", str(len(hosts)),
             "--hostfile", hf.name,
-            *env_flags,
             *rank_cmd,
         ])
 
@@ -560,6 +608,10 @@ def main(argv: list[str] | None = None) -> None:
         "--skip-staging", action="store_true", dest="skip_staging",
         help="Skip conda env and weight staging (use when already staged)",
     )
+    launch_parser.add_argument(
+        "--skip-preflight", action="store_true", dest="skip_preflight",
+        help="Skip the one-node environment check (torch, XPU tiles, vLLM) before launching",
+    )
     launch_parser.set_defaults(func=cmd_launch)
 
     # registry
@@ -614,6 +666,10 @@ def main(argv: list[str] | None = None) -> None:
     bench_parser.add_argument(
         "--apptainer-image", type=str, default=None, dest="apptainer_image",
         help="Path to staged Apptainer image (e.g. /tmp/vllm.sif)",
+    )
+    bench_parser.add_argument(
+        "--frameworks-module", type=str, default=None, dest="frameworks_module",
+        help="Module providing vLLM for the benchmark clients (default: frameworks)",
     )
     _add_registry_args(bench_parser)
     bench_parser.add_argument(

@@ -1,10 +1,17 @@
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <spawn.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
+#include <unistd.h>
 #include <mpi.h>
+
+extern char **environ;
 
 #define CHECK_ERROR(cond, errstr)               \
     do {                                        \
@@ -18,22 +25,92 @@
 
 static double get_elapsed(struct timespec t1, struct timespec t2);
 
+/* Any non-zero tar exit fails the copy. Exit 1 is not harmless: on create
+ * it means a file changed while it was read, and tar pads the shortfall
+ * with zeros, so the staged copy would be silently corrupt. */
+static int tar_failed(int status)
+{
+    return status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+}
+
+/* Start argv (looked up on PATH, no shell, so paths need no quoting) with its
+ * stdout (to_child == 0) or stdin (to_child == 1) on a pipe, and return our
+ * end of the pipe. posix_spawn avoids fork(), which is unsafe with the NIC
+ * memory registrations of an initialized MPI process. */
+static FILE *spawn(char *const argv[], int to_child, pid_t *pid)
+{
+    int fds[2];
+    if (pipe(fds) != 0) return NULL;
+    int target = to_child ? STDIN_FILENO : STDOUT_FILENO;
+    int theirs = to_child ? fds[0] : fds[1];
+    int ours = to_child ? fds[1] : fds[0];
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, theirs, target);
+    if (theirs != target) posix_spawn_file_actions_addclose(&actions, theirs);
+    posix_spawn_file_actions_addclose(&actions, ours);
+    int rc = posix_spawnp(pid, argv[0], &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(theirs);
+    if (rc != 0) {
+        close(ours);
+        errno = rc;
+        return NULL;
+    }
+    fcntl(ours, F_SETFD, FD_CLOEXEC); /* later children must not inherit it */
+    return fdopen(ours, to_child ? "w" : "r");
+}
+
+/* Close our end of a spawned child's pipe and return its wait status. */
+static int finish(FILE *stream, pid_t pid)
+{
+    int status;
+    fclose(stream);
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return status;
+}
+
+/* mkdir -p */
+static int make_dirs(const char *path)
+{
+    char *dir = strdup(path);
+    int rc = 0;
+    for (char *p = dir + 1; *p && rc == 0; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(dir, 0777) != 0 && errno != EEXIST) rc = -1;
+            *p = '/';
+        }
+    }
+    if (rc == 0 && mkdir(dir, 0777) != 0 && errno != EEXIST) rc = -1;
+    free(dir);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     struct timespec start, end;
     const char *destdir;
-    char command[4096];
     int rank;
     unsigned long long total_bytes = 0;
     int no_root_write = 0;
+    int dereference = 0;
 
     clock_gettime(CLOCK_MONOTONIC, &start);
 
     /* Parse args BEFORE MPI_Init — some implementations rewrite argv. */
     int positional[2];
     int npos = 0;
+    char *files_from = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--no-root-write") == 0) {
             no_root_write = 1;
+        } else if (strcmp(argv[i], "--dereference") == 0) {
+            dereference = 1;
+        } else if (strcmp(argv[i], "--files-from") == 0 && i + 1 < argc) {
+            files_from = strdup(argv[++i]);
         } else {
             if (npos < 2) positional[npos] = i;
             npos++;
@@ -49,36 +126,57 @@ int main(int argc, char **argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
     if (npos < 1) {
-        if (rank == 0) fprintf(stderr, "Usage: bcast [--no-root-write] <src> [dest]\n");
+        if (rank == 0) {
+            fprintf(stderr, "Usage: bcast [--no-root-write] [--dereference] [--files-from LIST] <src> [dest]\n"
+                            "  Copies <src> into <dest> on every rank. With --files-from, copies\n"
+                            "  only the entries named in LIST (NUL-terminated paths relative to\n"
+                            "  <src>) into <dest>. --dereference copies what symlinks point to.\n");
+        }
         MPI_Finalize();
         return 1;
     }
 
     FILE *archive = NULL;
+    pid_t archive_pid = 0;
 
     // --- RANK 0: OPEN READ STREAM ---
     if (rank == 0) {
         // Strip trailing slash to safely handle directories
         int last_idx = strlen(srcpath) - 1;
-        if (srcpath[last_idx] == '/') srcpath[last_idx] = '\0';
+        if (last_idx > 0 && srcpath[last_idx] == '/') srcpath[last_idx] = '\0';
 
         char *dup = strdup(srcpath);
-        char *slash = strrchr(dup, '/');
-        char *left, *right;
-
-        if (slash != NULL) {
-            *slash = '\0';
-            left = dup;
-            right = slash + 1;
+        char *tar_argv[12];
+        int n = 0;
+        tar_argv[n++] = "tar";
+        if (dereference) tar_argv[n++] = "--dereference";
+        if (files_from) {
+            // Only the listed entries, relative to srcpath
+            char *rest[] = {"-C", srcpath, "-cf", "-", "--null", "--verbatim-files-from",
+                            "-T", files_from, NULL};
+            for (char **arg = rest; *arg; arg++) tar_argv[n++] = *arg;
+            tar_argv[n] = NULL;
+            archive = spawn(tar_argv, 0, &archive_pid);
         } else {
-            left = ".";
-            right = dup;
-            // Use cwd as base if no path provided
-        }
+            char *slash = strrchr(dup, '/');
+            char *left, *right;
 
-        snprintf(command, sizeof(command), "tar -C %s -cf - %s", left, right);
-        archive = popen(command, "r");
-        CHECK_ERROR(!archive, "popen (read)");
+            if (slash != NULL) {
+                *slash = '\0';
+                left = (slash == dup) ? "/" : dup;
+                right = slash + 1;
+            } else {
+                left = ".";
+                right = dup;
+                // Use cwd as base if no path provided
+            }
+
+            char *rest[] = {"-C", left, "-cf", "-", "--", right, NULL};
+            for (char **arg = rest; *arg; arg++) tar_argv[n++] = *arg;
+            tar_argv[n] = NULL;
+            archive = spawn(tar_argv, 0, &archive_pid);
+        }
+        CHECK_ERROR(!archive, "spawning tar (read)");
         free(dup);
 
         printf("bcast: Broadcasting %s to %s ()...\n", srcpath, destdir);
@@ -87,14 +185,14 @@ int main(int argc, char **argv) {
     // --- OPEN WRITE STREAM (skip on rank 0 when --no-root-write) ---
     int skip_write = (rank == 0 && no_root_write);
     FILE *dest = NULL;
+    pid_t dest_pid = 0;
 
     if (!skip_write) {
-        snprintf(command, sizeof(command), "mkdir -p %s", destdir);
-        system(command);
+        CHECK_ERROR(make_dirs(destdir) != 0, destdir);
 
-        snprintf(command, sizeof(command), "tar -xf - -C %s", destdir);
-        dest = popen(command, "w");
-        CHECK_ERROR(!dest, "popen (write)");
+        char *untar_argv[] = {"tar", "-xf", "-", "-C", (char *)destdir, NULL};
+        dest = spawn(untar_argv, 1, &dest_pid);
+        CHECK_ERROR(!dest, "spawning tar (write)");
     }
 
     // --- STREAMING LOOP ---
@@ -149,15 +247,18 @@ int main(int argc, char **argv) {
         total_bytes += chunk_size;
     }
 
-    if (rank == 0) {
-        pclose(archive);
+    if (rank == 0 && tar_failed(finish(archive, archive_pid))) {
+        fprintf(stderr, "bcast: reading %s failed (tar error)\n", srcpath);
+        MPI_Abort(MPI_COMM_WORLD, 1);
     }
-    if (dest) {
-        pclose(dest);
+    if (dest && tar_failed(finish(dest, dest_pid))) {
+        fprintf(stderr, "Rank %d: extracting into %s failed (tar error)\n", rank, destdir);
+        MPI_Abort(MPI_COMM_WORLD, 1);
     }
     free(buf);
     free(srcpath);
     free(destpath);
+    free(files_from);
 
     // --- TIMING ---
     clock_gettime(CLOCK_MONOTONIC, &end);

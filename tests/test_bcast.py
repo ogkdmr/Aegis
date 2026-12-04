@@ -1,0 +1,112 @@
+"""tools/bcast.c run for real, as a one-rank MPI job (needs mpicc; skipped otherwise)."""
+import filecmp
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from tests.helpers import REPO_ROOT
+
+
+def _login_shell(cmd: str, **kw) -> subprocess.CompletedProcess:
+    """Run cmd in a login shell, which loads the MPI modules on Aurora."""
+    return subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=120, **kw)
+
+
+@pytest.fixture(scope="module")
+def bcast(tmp_path_factory) -> Path:
+    if shutil.which("bash") is None or _login_shell("command -v mpicc").returncode != 0:
+        pytest.skip("mpicc not available")
+    out = tmp_path_factory.mktemp("bcast") / "bcast"
+    built = _login_shell(f"mpicc -O2 -Wall -o '{out}' '{REPO_ROOT / 'tools' / 'bcast.c'}'")
+    assert built.returncode == 0, built.stderr
+    return out
+
+
+def _run(bcast: Path, *args: str) -> subprocess.CompletedProcess:
+    quoted = " ".join("'" + a.replace("'", "'\\''") + "'" for a in (str(bcast), *args))
+    return _login_shell(quoted)
+
+
+def _checkpoint(root: Path) -> Path:
+    ckpt = root / "my models" / "Ckpt v2"
+    (ckpt / "sub dir").mkdir(parents=True)
+    (ckpt / "config.json").write_text("{}")
+    (ckpt / "sub dir" / "tok.txt").write_text("t")
+    for i in (1, 2):
+        (ckpt / f"model-0000{i}-of-00002.safetensors").write_bytes(bytes(range(256)) * 1000 * i)
+    return ckpt
+
+
+def test_whole_tree_copy_with_spaces_in_paths(bcast, tmp_path):
+    # Copilot review on PR #7: paths were interpolated into shell commands.
+    ckpt = _checkpoint(tmp_path)
+    dest = tmp_path / "node tmp"
+    run = _run(bcast, str(ckpt), str(dest))
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert not filecmp.dircmp(ckpt, dest / "Ckpt v2").diff_files
+    assert (dest / "Ckpt v2" / "sub dir" / "tok.txt").read_text() == "t"
+
+
+def test_listed_copy_with_spaces_in_paths(bcast, tmp_path):
+    ckpt = _checkpoint(tmp_path)
+    listing = tmp_path / "run dir" / "stage" / "0_Ckpt v2.list"
+    listing.parent.mkdir(parents=True)
+    listing.write_bytes(b"config.json\0sub dir\0model-00002-of-00002.safetensors\0")
+    target = tmp_path / "node shm" / "Ckpt v2"
+    run = _run(bcast, "--files-from", str(listing), str(ckpt), str(target))
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert sorted(p.name for p in target.iterdir()) == ["config.json", "model-00002-of-00002.safetensors", "sub dir"]
+    assert filecmp.cmp(ckpt / "model-00002-of-00002.safetensors", target / "model-00002-of-00002.safetensors", shallow=False)
+
+
+def test_missing_listed_entry_fails(bcast, tmp_path):
+    ckpt = _checkpoint(tmp_path)
+    listing = tmp_path / "bad.list"
+    listing.write_bytes(b"missing.safetensors\0")
+    run = _run(bcast, "--files-from", str(listing), str(ckpt), str(tmp_path / "out"))
+    assert run.returncode != 0
+
+
+def test_newline_in_a_listed_name_cannot_add_entries(bcast, tmp_path):
+    # Copilot review on PR #7 (P1): a name containing a newline must stay one
+    # entry; split on newlines, "evil\n.." archived the checkpoint's parent.
+    ckpt = _checkpoint(tmp_path)
+    (ckpt.parent / "secret.txt").write_text("not part of the checkpoint")
+    (ckpt / "evil\n..").write_text("x")
+    listing = tmp_path / "evil.list"
+    listing.write_bytes(b"config.json\0evil\n..\0")
+    target = tmp_path / "node tmp" / "Ckpt v2"
+    run = _run(bcast, "--files-from", str(listing), str(ckpt), str(target))
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert sorted(p.name for p in target.iterdir()) == ["config.json", "evil\n.."]
+    assert not list(target.parent.rglob("secret.txt"))
+    assert "nul character" not in run.stderr  # read with --null, not tar's auto-detection
+
+
+def test_dereference_copies_the_link_target(bcast, tmp_path):
+    ckpt = _checkpoint(tmp_path)
+    (tmp_path / "outside.bin").write_bytes(b"outside data")
+    (ckpt / "linked.safetensors").symlink_to(tmp_path / "outside.bin")
+    listing = tmp_path / "deref.list"
+    listing.write_bytes(b"linked.safetensors\0")
+    target = tmp_path / "node tmp" / "Ckpt v2"
+    run = _run(bcast, "--dereference", "--files-from", str(listing), str(ckpt), str(target))
+    assert run.returncode == 0, run.stdout + run.stderr
+    staged = target / "linked.safetensors"
+    assert not staged.is_symlink() and staged.read_bytes() == b"outside data"
+
+
+def test_tar_exit_status_1_fails_the_broadcast(bcast, tmp_path):
+    # Copilot review on PR #7: GNU tar exits 1 when a file changes while it
+    # is read (and pads it with zeros); bcast accepted that as success.
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "tar").write_text('#!/bin/bash\ncase " $* " in *" -cf "*) exit 1 ;; *) cat > /dev/null ;; esac\n')
+    (stubs / "tar").chmod(0o755)
+    ckpt = _checkpoint(tmp_path)
+    quoted = " ".join("'" + a + "'" for a in (str(bcast), str(ckpt), str(tmp_path / "out")))
+    run = _login_shell(f"PATH='{stubs}':$PATH {quoted}")
+    assert run.returncode != 0
+    assert "tar error" in run.stderr

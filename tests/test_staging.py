@@ -1,0 +1,571 @@
+"""Weight staging: checkpoint detection, layout over stage dirs, capacity checks (ExaForge #18)."""
+import os
+import re
+import shlex
+from collections import namedtuple
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from aegis import launcher, staging
+from aegis.config import AegisConfig, ModelConfig
+from aegis.staging import (
+    GB,
+    StagingError,
+    check_capacity,
+    checkpoint_format,
+    hub_cache,
+    plan_staging,
+    served_path,
+)
+
+from tests.helpers import fake_nodes, run_launch
+
+GiB = 2**30
+Usage = namedtuple("Usage", "total used free")
+TMPFS_FREE = 527624644 * 1024          # Aurora compute node: /tmp and /dev/shm, 504G each
+MEM_AVAILABLE_KB = 1118 * 2**20         # `free -g`: 1118 GiB available at job start
+
+
+def make_ergo(root: Path) -> Path:
+    """A sparse stand-in for the 626 GB, 65-shard Ergo checkpoint."""
+    ckpt = root / "models" / "Ergo"
+    (ckpt / "assets").mkdir(parents=True)
+    (ckpt / "config.json").write_text('{"model_type": "ergo"}')
+    (ckpt / "model.safetensors.index.json").write_text("{}")
+    (ckpt / "tokenizer.model").write_bytes(b"x" * 1000)
+    (ckpt / "assets" / "logo.png").write_bytes(b"x" * 10)
+    sizes = [12885983240, 1376977928] + [9711093768] * 63
+    for i, size in enumerate(sizes, 1):
+        with open(ckpt / f"model-{i:05d}-of-00065.safetensors", "wb") as f:
+            f.truncate(size)
+    return ckpt
+
+
+def make_hf_cache(root: Path, name="models--openai--gpt-oss-20b") -> Path:
+    tree = root / "hub" / name
+    (tree / "blobs").mkdir(parents=True)
+    (tree / "snapshots" / "abc").mkdir(parents=True)
+    with open(tree / "blobs" / "b1", "wb") as f:
+        f.truncate(13 * GB)
+    (tree / "snapshots" / "abc" / "model.safetensors").symlink_to("../../blobs/b1")
+    return tree
+
+
+@pytest.fixture
+def node(tmp_path, monkeypatch):
+    """Two RAM-backed stage dirs with Aurora's limits, and Aurora's MemAvailable."""
+    tmp, shm = tmp_path / "node_tmp", tmp_path / "node_shm"
+    tmp.mkdir()
+    shm.mkdir()
+    mounts = {"/": "xfs", os.path.realpath(tmp): "tmpfs", os.path.realpath(shm): "tmpfs"}
+    used: dict[str, int] = {}
+    monkeypatch.setattr(staging.shutil, "disk_usage",
+                        lambda p: Usage(TMPFS_FREE, used.get(str(p), 0), TMPFS_FREE - used.get(str(p), 0)))
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal: 1189000000 kB\nMemAvailable: {MEM_AVAILABLE_KB} kB\n")
+    return {"tmp": str(tmp), "shm": str(shm), "mounts": mounts, "meminfo": str(meminfo), "used": used}
+
+
+def _ergo_config(ckpt: Path, stage_dirs, **kw) -> AegisConfig:
+    return AegisConfig(stage_dirs=list(stage_dirs), models=[ModelConfig(
+        model="ergo", tensor_parallel_size=4, pipeline_parallel_size=3, model_source=str(ckpt), **kw)])
+
+
+# -- checkpoint format -----------------------------------------------------
+
+def test_checkpoint_formats(tmp_path):
+    assert checkpoint_format(make_ergo(tmp_path)) == "plain"
+    assert checkpoint_format(make_hf_cache(tmp_path)) == "hf_cache"
+    assert checkpoint_format(tmp_path / "missing" / "models--a--b") == "hf_cache"
+    assert checkpoint_format(tmp_path / "missing" / "Ergo") == "plain"
+
+
+def test_snapshot_dir_is_rejected(tmp_path):
+    with pytest.raises(StagingError, match="models--<org>--<name>"):
+        checkpoint_format(make_hf_cache(tmp_path) / "snapshots" / "abc")
+
+
+def test_other_sources_are_staged_as_before(tmp_path, node):
+    # e.g. a Mistral-format dir (params.json) or a GGUF file: main staged
+    # these into {hf_home}/hub and served them by the model name.
+    mistral = tmp_path / "Mistral-Large"
+    mistral.mkdir()
+    (mistral / "params.json").write_text("{}")
+    assert checkpoint_format(mistral) == "other"
+    m = ModelConfig(model=f"{node['tmp']}/hf_home/hub/Mistral-Large", model_source=str(mistral))
+    assert served_path(m, ["/tmp"]) is None and hub_cache(m) is None
+    cfg = AegisConfig(hf_home=f"{node['tmp']}/hf_home", models=[m])
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert (copy.target, copy.entries) == (f"{node['tmp']}/hf_home/hub/Mistral-Large", None)
+
+
+def test_served_path_and_hub_cache(tmp_path):
+    ergo, hf = str(make_ergo(tmp_path)), str(make_hf_cache(tmp_path))
+    dirs = ["/tmp", "/dev/shm"]
+    assert served_path(ModelConfig(model="ergo", model_source=ergo), dirs) == "/tmp/Ergo"
+    assert served_path(ModelConfig(model="ergo", model_source=ergo, stage_weights=False), dirs) == ergo
+    assert served_path(ModelConfig(model="gpt", model_source=hf), dirs) is None
+    assert served_path(ModelConfig(model="gpt"), dirs) is None
+    assert hub_cache(ModelConfig(model="gpt", model_source=hf)) is None
+    assert hub_cache(ModelConfig(model="gpt", model_source=hf, stage_weights=False)) == str(Path(hf).parent)
+
+
+# -- plan -----------------------------------------------------------------
+
+def test_single_stage_dir_copies_the_whole_tree(tmp_path, node):
+    ckpt = make_ergo(tmp_path)
+    plan = plan_staging(_ergo_config(ckpt, [node["tmp"]]), node["mounts"])
+    (copy,) = plan.copies
+    assert (copy.source, copy.target, copy.entries) == (ckpt, f"{node['tmp']}/Ergo", None)
+    assert copy.nbytes == staging.tree_bytes(ckpt) > 626 * GB
+    assert plan.links == {}
+
+
+def test_shards_are_spread_over_stage_dirs_and_linked(tmp_path, node):
+    ckpt = make_ergo(tmp_path)
+    plan = plan_staging(_ergo_config(ckpt, [node["tmp"], node["shm"]]), node["mounts"])
+    primary, secondary = plan.copies
+    assert primary.target == f"{node['tmp']}/Ergo" and secondary.target == f"{node['shm']}/Ergo"
+    for small in ("config.json", "model.safetensors.index.json", "tokenizer.model", "assets"):
+        assert small in primary.entries
+    shards = sorted(p.name for p in ckpt.glob("*.safetensors"))
+    assert sorted(e for e in primary.entries + secondary.entries if e.endswith(".safetensors")) == shards
+    # Balanced to within one shard, and each half fits a 504G tmpfs.
+    assert abs(primary.nbytes - secondary.nbytes) < 13 * GB
+    assert max(primary.nbytes, secondary.nbytes) < TMPFS_FREE
+    assert plan.links == {
+        f"{node['tmp']}/Ergo": {n: f"{node['shm']}/Ergo/{n}" for n in sorted(secondary.entries)}
+    }
+
+
+def test_hf_cache_keeps_todays_target(tmp_path, node):
+    tree = make_hf_cache(tmp_path)
+    cfg = AegisConfig(hf_home=f"{node['tmp']}/hf_home", stage_dirs=[node["tmp"], node["shm"]],
+                      models=[ModelConfig(model="openai/gpt-oss-20b", model_source=str(tree), download_weights=True)])
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert copy.target == f"{node['tmp']}/hf_home/hub/models--openai--gpt-oss-20b"
+    assert copy.entries is None
+    assert copy.no_root_write is False  # the first node does not hold the weights yet
+    assert copy.nbytes == 13 * GB       # blobs once; snapshot symlinks are free
+
+
+def test_same_source_twice_is_staged_once(tmp_path, node):
+    ckpt = str(make_ergo(tmp_path))
+    cfg = AegisConfig(stage_dirs=[node["tmp"]], models=[
+        ModelConfig(model="ergo", model_source=ckpt), ModelConfig(model="ergo-eager", model_source=ckpt)])
+    assert len(plan_staging(cfg, node["mounts"]).copies) == 1
+
+
+def test_two_sources_with_one_basename_collide(tmp_path, node):
+    a, b = make_ergo(tmp_path / "a"), make_ergo(tmp_path / "b")
+    cfg = AegisConfig(stage_dirs=[node["tmp"]], models=[
+        ModelConfig(model="x", model_source=str(a)), ModelConfig(model="y", model_source=str(b))])
+    with pytest.raises(StagingError, match="both be staged"):
+        plan_staging(cfg, node["mounts"])
+
+
+def test_unstaged_models_are_skipped(tmp_path, node):
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"]], stage_weights=False)
+    assert plan_staging(cfg, node["mounts"]).copies == []
+
+
+# -- capacity ---------------------------------------------------------------
+
+def test_ergo_does_not_fit_one_tmpfs(tmp_path, node):
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"]])
+    plan = plan_staging(cfg, node["mounts"])
+    with pytest.raises(StagingError) as err:
+        check_capacity(plan, cfg, node["mounts"], node["meminfo"])
+    msg = str(err.value)
+    assert re.search(r"node_tmp \(tmpfs\) needs 626\.\d GB but has 540\.3 GB free", msg)
+    assert "stage_dirs: [/tmp, /dev/shm]" in msg and "stage_weights: false" in msg
+
+
+def test_ergo_fits_tmp_plus_shm(tmp_path, node):
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    summary = check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], node["meminfo"])
+    assert len(summary) == 3
+    assert summary[-1].startswith("RAM: 626.")
+
+
+def test_ram_headroom_is_enforced(tmp_path, node):
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    cfg.ram_headroom_gb = 600
+    with pytest.raises(StagingError, match=r"below ram_headroom_gb \(600 GB\)"):
+        check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], node["meminfo"])
+
+
+def test_disk_backed_dirs_skip_the_ram_check(tmp_path, node):
+    node["mounts"][os.path.realpath(node["tmp"])] = "xfs"
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    plan = plan_staging(cfg, node["mounts"])
+    summary = check_capacity(plan, cfg, node["mounts"], node["meminfo"])
+    shm_bytes = plan.usage[os.path.realpath(node["shm"])]
+    assert summary[-1].startswith(f"RAM: {shm_bytes / GB:.1f} GB staged")  # only the tmpfs half
+
+
+def test_ram_failure_hints(tmp_path, node):
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    cfg.ram_headroom_gb = 10_000
+    with pytest.raises(StagingError) as err:
+        check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], node["meminfo"])
+    assert "To fix: lower ram_headroom_gb if the node can spare the memory; or set stage_weights: false" in str(err.value)
+
+
+def _conda_pack(tmp_path, unpacked: int) -> Path:
+    """A small .tar.gz that expands to `unpacked` bytes."""
+    import tarfile
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(b"\0" * unpacked)
+    tarball = tmp_path / "env.tar.gz"
+    with tarfile.open(tarball, "w:gz") as tar:
+        tar.add(payload, arcname="lib/payload.bin")
+    return tarball
+
+
+def test_conda_env_counts_against_tmp(tmp_path, node, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    tarball = _conda_pack(tmp_path, 3_000_000)
+    node["mounts"]["/tmp"] = "tmpfs"
+    cfg = AegisConfig(conda_env=str(tarball), stage_dirs=[node["tmp"]], models=[ModelConfig(model="m")])
+    assert plan_staging(cfg, node["mounts"]).usage["/tmp"] == tarball.stat().st_size + 3_000_000
+
+
+def test_meminfo_parsing(tmp_path):
+    f = tmp_path / "meminfo"
+    f.write_text("MemTotal: 10 kB\nMemFree: 5 kB\nMemAvailable: 7 kB\n")
+    assert staging.mem_available(str(f)) == 7 * 1024
+
+
+def test_mount_lookup_uses_the_longest_prefix(tmp_path):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    real = os.path.realpath(tmp_path)
+    mounts = {"/": "xfs", real: "tmpfs", f"{real}/a": "ext4"}
+    assert staging.mount_of(tmp_path / "a" / "b" / "not_yet", mounts) == f"{real}/a"
+    assert staging.mount_of(tmp_path, mounts) == real
+
+
+# -- broadcasts ---------------------------------------------------------------
+
+BCAST = ["mpiexec", "-ppn", "1", "--cpu-bind", "numa", "/x/bcast"]
+
+
+def _stage(cfg: AegisConfig, plan, tmp_path) -> list[list[str]]:
+    cfg.endpoints_file = str(tmp_path / "run" / "aegis_endpoints.txt")
+    calls = []
+    run = lambda cmd, env: calls.append(cmd) or MagicMock(returncode=0)  # noqa: E731
+    with patch.object(launcher, "_ensure_bcast", return_value=Path("/x/bcast")), \
+         patch.object(launcher.subprocess, "run", side_effect=run):
+        launcher.stage_weights(cfg, plan)
+    assert all(c[:6] == BCAST for c in calls)
+    return [c[6:] for c in calls]
+
+
+def test_whole_tree_broadcast_is_todays_command(tmp_path, node):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"]])
+    assert _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path) == [[str(ckpt), node["tmp"]]]
+
+
+def test_split_broadcasts_then_links(tmp_path, node):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    plan = plan_staging(cfg, node["mounts"])
+    primary, secondary, links = _stage(cfg, plan, tmp_path)
+    assert primary[0] == "--files-from" and primary[2:] == [str(ckpt), f"{node['tmp']}/Ergo"]
+    assert Path(primary[1]).read_bytes().decode().split("\0")[:-1] == plan.copies[0].entries
+    assert secondary[0] == "--files-from" and secondary[2:] == [str(ckpt), f"{node['shm']}/Ergo"]
+    assert Path(secondary[1]).read_bytes().decode().split("\0")[:-1] == plan.copies[1].entries
+    tree, dest = links
+    assert dest == node["tmp"] and Path(tree).name == "Ergo"
+    assert {p.name: os.readlink(p) for p in Path(tree).iterdir()} == plan.links[f"{node['tmp']}/Ergo"]
+
+
+def test_gpt_oss_hf_cache_broadcast_has_no_root_write_flag(tmp_path, node):
+    # main passed --no-root-write whenever download_weights was set, so the
+    # first node never received weights that were not downloaded there.
+    tree = make_hf_cache(tmp_path)
+    cfg = AegisConfig(hf_home=f"{node['tmp']}/hf_home", models=[
+        ModelConfig(model="openai/gpt-oss-20b", model_source=str(tree), download_weights=True)])
+    assert _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path) == [[str(tree), f"{node['tmp']}/hf_home/hub"]]
+
+
+def test_download_into_hf_home_skips_the_root_write(tmp_path, node):
+    hf_home = f"{node['tmp']}/hf_home"
+    cfg = AegisConfig(hf_home=hf_home, models=[ModelConfig(model="org/m", download_weights=True)])
+
+    def fake_download(repo, cache_dir, token):
+        snapshot = Path(cache_dir) / "models--org--m" / "snapshots" / "abc"
+        snapshot.mkdir(parents=True)
+        return str(snapshot)
+
+    with patch("huggingface_hub.snapshot_download", side_effect=fake_download):
+        launcher.download_missing_weights(cfg)
+    assert cfg.models[0].model_source == f"{hf_home}/hub/models--org--m"
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert copy.no_root_write and copy.target == cfg.models[0].model_source
+
+
+# -- serving ----------------------------------------------------------------
+
+def test_staged_plain_checkpoint_is_served_by_path(tmp_path, monkeypatch):
+    cfg = _ergo_config(make_ergo(tmp_path / "lus"), ["/tmp", "/dev/shm"])
+    (inst,) = run_launch(cfg, fake_nodes(1), tmp_path, monkeypatch)["launched"]
+    assert "vllm serve /tmp/Ergo \\\n    --served-model-name ergo \\" in inst["script"]
+
+
+def test_unstaged_plain_checkpoint_is_served_in_place(tmp_path, monkeypatch):
+    ckpt = make_ergo(tmp_path / "lus")
+    cfg = _ergo_config(ckpt, ["/tmp"], stage_weights=False)
+    (inst,) = run_launch(cfg, fake_nodes(1), tmp_path, monkeypatch)["launched"]
+    assert f"vllm serve {ckpt} \\\n    --served-model-name ergo \\" in inst["script"]
+
+
+def test_unstaged_hf_cache_is_served_by_name_from_its_cache(tmp_path, monkeypatch):
+    tree = make_hf_cache(tmp_path / "flare")
+    cfg = AegisConfig(models=[ModelConfig(model="openai/gpt-oss-20b", model_source=str(tree), stage_weights=False)])
+    (inst,) = run_launch(cfg, fake_nodes(1), tmp_path, monkeypatch)["launched"]
+    assert f"export HF_HUB_CACHE={shlex.quote(str(tree.parent))}\n" in inst["script"]
+    assert "vllm serve openai/gpt-oss-20b \\" in inst["script"]
+    assert "--served-model-name" not in inst["script"]
+
+
+def test_missing_conda_env_is_a_clear_error(tmp_path, node):
+    cfg = AegisConfig(conda_env=str(tmp_path / "gone.tar.gz"), models=[ModelConfig(model="m")])
+    with pytest.raises(StagingError, match="conda_env .* does not exist"):
+        plan_staging(cfg, node["mounts"])
+
+
+# -- review fixes ---------------------------------------------------------------
+
+def test_download_already_on_this_node_is_not_counted_twice(tmp_path, node):
+    # The first node already holds the download: its free space and
+    # MemAvailable already reflect it, so counting it again would fail a
+    # 350 GB model on a 600 GB tmpfs with 250 GB left.
+    hf_home = Path(node["tmp"]) / "hf_home"
+    tree = make_hf_cache(hf_home, name="models--org--big")
+    os.truncate(tree / "blobs" / "b1", 350 * GB)
+    cfg = AegisConfig(hf_home=str(hf_home), models=[ModelConfig(model="org/big", model_source=str(tree))])
+    node["used"][os.path.realpath(node["tmp"])] = TMPFS_FREE - 250 * GB
+    plan = plan_staging(cfg, node["mounts"])
+    (copy,) = plan.copies
+    assert copy.no_root_write and copy.nbytes == 350 * GB
+    check_capacity(plan, cfg, node["mounts"], node["meminfo"])  # does not raise
+
+
+def test_plain_download_into_the_primary_dir_skips_the_root_write(tmp_path, node):
+    ckpt = make_ergo(Path(node["tmp"]))  # node_tmp/models/Ergo
+    cfg = AegisConfig(stage_dirs=[str(ckpt.parent)], models=[ModelConfig(model="ergo", model_source=str(ckpt))])
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert copy.no_root_write and copy.target == str(ckpt)
+
+
+def test_symlinked_source_is_copied_through_the_link(tmp_path, node):
+    real = make_ergo(tmp_path / "v2")
+    link = tmp_path / "models" / "Ergo"
+    link.parent.mkdir()
+    link.symlink_to(real)
+    cfg = _ergo_config(link, [node["tmp"]])
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert copy.target == f"{node['tmp']}/Ergo"  # named after the link, as served_path is
+    assert copy.entries == sorted(os.listdir(real))  # bcast --files-from: tar -C follows the link
+    assert copy.nbytes == staging.tree_bytes(real) > 626 * GB
+    (args,) = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
+    assert args[0] == "--files-from" and args[2:] == [str(link), f"{node['tmp']}/Ergo"]
+
+
+def test_apptainer_sandbox_dir_is_accepted(tmp_path, node):
+    sandbox = tmp_path / "vllm.sandbox"
+    (sandbox / "bin").mkdir(parents=True)
+    (sandbox / "bin" / "vllm").write_bytes(b"x" * 100)
+    node["mounts"]["/tmp"] = "tmpfs"
+    cfg = AegisConfig(apptainer_image=str(sandbox), models=[ModelConfig(model="m")])
+    assert plan_staging(cfg, node["mounts"]).usage["/tmp"] == 100
+
+
+def test_relative_model_source_is_staged_under_its_name(tmp_path, node, monkeypatch):
+    # Copilot review on PR #7: `model_source: .` has an empty basename, so the
+    # target was "/tmp/" and the whole-tree broadcast extracted into "/".
+    ckpt = make_ergo(tmp_path)
+    monkeypatch.chdir(ckpt)
+    cfg = _ergo_config(".", [node["tmp"]])
+    assert served_path(cfg.models[0], cfg.stage_dirs) == f"{node['tmp']}/Ergo"
+    plan = plan_staging(cfg, node["mounts"])
+    assert plan.copies[0].target == f"{node['tmp']}/Ergo"
+    assert _stage(cfg, plan, tmp_path) == [[str(ckpt), node["tmp"]]]
+
+
+def test_model_source_without_a_name_is_refused(node, monkeypatch):
+    # Before the fix this sized (and would have broadcast) the whole root
+    # filesystem; fail fast here instead of walking it.
+    monkeypatch.setattr(staging, "tree_bytes", lambda p: pytest.fail(f"sized {p}"))
+    cfg = AegisConfig(stage_dirs=[node["tmp"]], models=[ModelConfig(model="m", model_source="/")])
+    with pytest.raises(StagingError, match="no directory name"):
+        plan_staging(cfg, node["mounts"])
+
+
+def test_resident_weights_still_get_the_ram_headroom_check(tmp_path, node):
+    # Copilot review on PR #7: weights already at their target count 0 bytes,
+    # which skipped the RAM check: a node with 100 GB MemAvailable passed
+    # despite ram_headroom_gb: 200.
+    hf_home = Path(node["tmp"]) / "hf_home"
+    tree = make_hf_cache(hf_home, name="models--org--big")
+    cfg = AegisConfig(hf_home=str(hf_home), models=[ModelConfig(model="org/big", model_source=str(tree))])
+    low = tmp_path / "meminfo_low"
+    low.write_text(f"MemAvailable: {100 * GB // 1024} kB\n")
+    plan = plan_staging(cfg, node["mounts"])
+    assert plan.copies[0].no_root_write
+    with pytest.raises(StagingError, match=r"leave 100\.0 GB .* below ram_headroom_gb \(200 GB\)"):
+        check_capacity(plan, cfg, node["mounts"], str(low))
+
+
+def test_nothing_staged_skips_the_ram_check(tmp_path, node):
+    low = tmp_path / "meminfo_low"
+    low.write_text(f"MemAvailable: {10 * GB // 1024} kB\n")
+    cfg = AegisConfig(stage_dirs=[node["tmp"]], models=[ModelConfig(model="org/m")])
+    assert check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], str(low)) == []
+
+
+def test_split_staging_never_copies_a_source_onto_itself(tmp_path, node):
+    # Copilot review on PR #7 (P1): with model_source: /dev/shm/Ergo and
+    # stage_dirs [/tmp, /dev/shm], the /dev/shm copy targeted its own source
+    # without --no-root-write, and its bytes were counted again.
+    import shutil as sh
+    source = Path(node["shm"]) / "Ergo"
+    sh.move(str(make_ergo(tmp_path / "build")), str(source))
+    cfg = _ergo_config(source, [node["tmp"], node["shm"]])
+    plan = plan_staging(cfg, node["mounts"])
+    by_target = {c.target: c for c in plan.copies}
+    assert by_target[str(source)].no_root_write
+    assert not by_target[f"{node['tmp']}/Ergo"].no_root_write
+    assert plan.usage[os.path.realpath(node["shm"])] == 0  # already resident on this node
+
+
+
+def test_conda_capacity_includes_the_unpacked_env(tmp_path, node, monkeypatch):
+    # Copilot review on PR #7: only the archive was reserved, but /tmp holds
+    # the archive and the env unpacked next to it; a 10 MB env passed with 5 MB free.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    tarball = _conda_pack(tmp_path, 10_000_000)
+    node["mounts"]["/tmp"] = "xfs"
+    node["used"]["/tmp"] = TMPFS_FREE - 5_000_000
+    cfg = AegisConfig(conda_env=str(tarball), models=[ModelConfig(model="m")])
+    with pytest.raises(StagingError, match=r"/tmp \(xfs\) needs 0\.0 GB but has 0\.0 GB free"):
+        check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], node["meminfo"])
+
+
+def test_unpacked_size_is_measured_once_per_archive(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    tarball = _conda_pack(tmp_path, 1_000_000)
+    assert staging.unpacked_bytes(str(tarball)) == 1_000_000
+    with patch("tarfile.open", side_effect=AssertionError("measured twice")):
+        assert staging.unpacked_bytes(str(tarball)) == 1_000_000
+
+
+def test_file_lists_are_nul_separated(tmp_path, node):
+    # Copilot review on PR #7 (P1): newline-separated --files-from lists let
+    # an entry named "evil\n.." add ".." (the checkpoint's parent) to the copy.
+    ckpt = make_ergo(tmp_path)
+    (ckpt / "evil\n..").write_text("x")
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    plan = plan_staging(cfg, node["mounts"])
+    primary_args = _stage(cfg, plan, tmp_path)[0]
+    listed = Path(primary_args[1]).read_bytes()
+    assert listed == b"".join(os.fsencode(e) + b"\0" for e in plan.copies[0].entries)
+    assert "evil\n.." in plan.copies[0].entries and ".." not in plan.copies[0].entries
+
+
+def test_unstaged_source_in_ram_still_gets_the_headroom_check(tmp_path, node):
+    # Copilot review on PR #7: stage_weights: false left a tmpfs-resident
+    # source (e.g. /dev/shm/Ergo) out of the plan, so MemAvailable was never
+    # compared with ram_headroom_gb.
+    import shutil as sh
+    source = Path(node["shm"]) / "Ergo"
+    sh.move(str(make_ergo(tmp_path / "build")), str(source))
+    cfg = _ergo_config(source, [node["tmp"]], stage_weights=False)
+    low = tmp_path / "meminfo_low"
+    low.write_text(f"MemAvailable: {100 * GB // 1024} kB\n")
+    plan = plan_staging(cfg, node["mounts"])
+    assert plan.copies == []
+    with pytest.raises(StagingError, match=r"below ram_headroom_gb \(200 GB\)"):
+        check_capacity(plan, cfg, node["mounts"], str(low))
+
+
+def test_unstaged_source_on_disk_skips_the_headroom_check(tmp_path, node):
+    low = tmp_path / "meminfo_low"
+    low.write_text(f"MemAvailable: {10 * GB // 1024} kB\n")
+    cfg = _ergo_config(make_ergo(tmp_path / "lus"), [node["tmp"]], stage_weights=False)
+    assert check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], str(low)) == []
+
+
+def _linked_checkpoint(root: Path) -> Path:
+    """A plain checkpoint with a shard symlinked to outside it, and an in-tree link."""
+    blobs = root / "blobs"
+    blobs.mkdir(parents=True)
+    with open(blobs / "shard2", "wb") as f:
+        f.truncate(5_000_000)
+    ckpt = root / "models" / "Ckpt"
+    ckpt.mkdir(parents=True)
+    (ckpt / "config.json").write_text("{}")
+    with open(ckpt / "model-00001-of-00002.safetensors", "wb") as f:
+        f.truncate(3_000_000)
+    (ckpt / "model-00002-of-00002.safetensors").symlink_to("../../blobs/shard2")
+    (ckpt / "alias.json").symlink_to("config.json")
+    return ckpt
+
+
+def test_shards_linked_from_outside_the_checkpoint_are_dereferenced(tmp_path, node):
+    # Copilot review on PR #7: a shard symlinked to outside the source dir was
+    # staged as the link itself, which dangles on the nodes, and counted as 0 bytes.
+    ckpt = _linked_checkpoint(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"]])
+    plan = plan_staging(cfg, node["mounts"])
+    by_kind = {c.dereference: c for c in plan.copies}
+    assert by_kind[True].entries == ["model-00002-of-00002.safetensors"]
+    assert by_kind[True].nbytes == 5_000_000  # the target's size
+    assert by_kind[False].entries == ["alias.json", "config.json", "model-00001-of-00002.safetensors"]
+    assert {c.target for c in plan.copies} == {f"{node['tmp']}/Ckpt"}
+    (plain_args, deref_args) = sorted(_stage(cfg, plan, tmp_path), key=lambda a: "--dereference" in a)
+    assert "--dereference" in deref_args and "--dereference" not in plain_args
+
+
+def test_linked_shards_are_placed_like_other_shards(tmp_path, node):
+    ckpt = _linked_checkpoint(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    plan = plan_staging(cfg, node["mounts"])
+    placed = {e: c for c in plan.copies for e in c.entries}
+    assert placed["model-00002-of-00002.safetensors"].dereference
+    assert sum(c.nbytes for c in plan.copies) == 8_000_000 + 2  # both shards plus config.json
+
+
+def test_absolute_links_inside_the_checkpoint_are_dereferenced(tmp_path, node):
+    # Copilot review on PR #7: an absolute link to another file inside the
+    # source was kept as a link, so the staged model still read the source FS.
+    ckpt = _linked_checkpoint(tmp_path)
+    (ckpt / "blob").mkdir()
+    with open(ckpt / "blob" / "shard3", "wb") as f:
+        f.truncate(2_000_000)
+    (ckpt / "model-00003-of-00003.safetensors").symlink_to(ckpt / "blob" / "shard3")  # absolute
+    plan = plan_staging(_ergo_config(ckpt, [node["tmp"]]), node["mounts"])
+    deref = next(c for c in plan.copies if c.dereference)
+    assert "model-00003-of-00003.safetensors" in deref.entries
+    kept = next(c for c in plan.copies if not c.dereference)
+    assert "alias.json" in kept.entries  # a relative in-tree link stays a link
+
+
+def test_symlinked_single_file_source_is_copied_through_the_link(tmp_path, node):
+    # Copilot review on PR #7: a symlink to a single file (e.g. a GGUF) was
+    # archived as the link itself and dangled on the nodes.
+    real = tmp_path / "weights" / "model-v2.gguf"
+    real.parent.mkdir()
+    with open(real, "wb") as f:
+        f.truncate(4_000_000)
+    link = tmp_path / "model.gguf"
+    link.symlink_to("weights/model-v2.gguf")
+    cfg = AegisConfig(hf_home=f"{node['tmp']}/hf_home", models=[ModelConfig(model="m", model_source=str(link))])
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert copy.dereference and copy.entries is None and copy.nbytes == 4_000_000
+    (args,) = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
+    assert args == ["--dereference", str(link), f"{node['tmp']}/hf_home/hub"]

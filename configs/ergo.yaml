@@ -1,0 +1,58 @@
+# Amazon Ergo (1.1T-parameter MoE, MXFP4) on Aurora: one instance per node,
+# TP=4 x PP=3 = all 12 tiles, from ALCF's pinned frameworks module.
+# Serving recipe: github.com/ogkdmr/Ergo-Aurora-Deploy, scripts/serve_ergo.sh.
+#
+#   aegis submit --config configs/ergo.yaml --wait
+account: ModCon
+queue: debug
+walltime: "01:00:00"
+filesystems: flare:home
+frameworks_module: frameworks/2026.1.0
+
+# The checkpoint is 626 GB; a compute node's /tmp and /dev/shm are separate
+# 504G tmpfs mounts on 1134 GB of RAM, so the shards are spread over both
+# (and symlinked into /tmp/Ergo). 200 GB of RAM stays free for vLLM's workers.
+stage_dirs: [/tmp, /dev/shm]
+ram_headroom_gb: 200
+
+models:
+  - model: ergo                      # the served model name
+    model_source: /lus/flare/projects/ModCon/ogokdemir/models/Ergo
+    instances: 1
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 3
+    env:
+      # The Ergo vLLM plugin, with the ergo tokenizer, chat renderer and the
+      # reasoning/tool-call parsers used below.
+      PYTHONPATH: /home/ogokdemir/ergo/plugin
+      VLLM_WORKER_MULTIPROC_METHOD: spawn
+      TORCH_COMPILE_DISABLE: "1"
+      CCL_PROCESS_LAUNCHER: "None"
+      # XPU decode graphs are 1.3-1.5x faster at low load but froze the engine under
+      # real Claude Code traffic (Ergo-Aurora-Deploy#4), so serve agents eagerly. To try
+      # graphs: set enforce_eager: false, uncomment the next line and the
+      # --compilation-config pair at the end of extra_vllm_args.
+      # VLLM_XPU_ENABLE_XPU_GRAPH: "1"
+    enforce_eager: true
+    dtype: null                      # use the checkpoint's dtype (bfloat16), as the recipe does
+    trust_remote_code: false         # the plugin registers Ergo; there is no remote code
+    numa: none                       # 12 tiles span both sockets: no socket-0 pinning
+    prewarm: []                      # the harmony pre-warm is for gpt-oss
+    startup_timeout: 1800            # cold start from Lustre was 9-13 min
+    extra_vllm_args:
+      - --max-model-len
+      - "65536"
+      - --max-num-seqs
+      - "64"
+      - --max-num-batched-tokens
+      - "2048"
+      - --gpu-memory-utilization
+      - "0.95"
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - ergo
+      - --reasoning-parser
+      - ergo
+      # Capture decode graphs for every batch size up to --max-num-seqs.
+      # - --compilation-config
+      # - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32,48,64]}'

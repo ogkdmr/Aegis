@@ -1,20 +1,24 @@
 """Core orchestration: stage weights, launch vLLM instances."""
 
 import errno
-import math
 import os
+import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
 import urllib.error
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
+from dataclasses import dataclass
 from pathlib import Path
 
 from jinja2 import Environment, PackageLoader
 
-from .config import AegisConfig, GPUS_PER_NODE, ModelConfig
+from .config import GPUS_PER_NODE, AegisConfig, ModelConfig
+from .staging import GB, StagePlan, hub_cache, plan_staging, served_path
 
 _verbose = False
 
@@ -138,15 +142,16 @@ def stage_apptainer_image(config: AegisConfig) -> float | None:
     return elapsed
 
 
-def _download_hf_weights(config: AegisConfig) -> None:
+def download_missing_weights(config: AegisConfig) -> None:
     """Download model weights from HuggingFace Hub.
 
     Two cases trigger a download:
     - model_source is set but the path does not yet exist on disk: weights are
-      downloaded directly into model_source so the same config can be reused on
-      future runs without re-downloading.
+      downloaded directly into model_source (a plain checkpoint directory) so
+      the same config can be reused on future runs without re-downloading.
     - download_weights is True and no model_source is set: weights are
-      downloaded into hf_home and model_source is set to the resulting path.
+      downloaded into the {hf_home}/hub cache on this node and model_source is
+      set to the resulting models--<org>--<name> tree.
     """
     needs_download = [
         m for m in config.models
@@ -178,116 +183,183 @@ def _download_hf_weights(config: AegisConfig) -> None:
             snapshot_download(m.model, local_dir=m.model_source, token=token)
             print(f"Downloaded {m.model} to {m.model_source}", file=sys.stderr)
         else:
-            # download_weights=True, no model_source: download into hf_home cache
+            # download_weights=True, no model_source: download into the hf_home cache
             print(f"Downloading weights from HuggingFace Hub: {m.model}", file=sys.stderr)
-            downloaded_path = snapshot_download(m.model, cache_dir=config.hf_home, token=token)
-            print(f"Downloaded {m.model} to {downloaded_path}", file=sys.stderr)
-            m.model_source = downloaded_path
+            snapshot = snapshot_download(m.model, cache_dir=f"{config.hf_home}/hub", token=token)
+            print(f"Downloaded {m.model} to {snapshot}", file=sys.stderr)
+            m.model_source = str(Path(snapshot).parents[1])  # .../models--<org>--<name>
 
 
-def stage_weights(config: AegisConfig) -> float | None:
-    """Compile bcast (if needed) and broadcast model weights to local storage.
-
-    Returns the total elapsed time in seconds, or None if staging was skipped.
-    """
-    _download_hf_weights(config)
-
-    if not any(m.model_source for m in config.models):
-        print("No model_source specified, skipping weight staging.", file=sys.stderr)
-        return None
-
-    bcast_bin = _ensure_bcast()
-
-    dest = f"{config.hf_home}/hub"
+def _bcast(bcast_bin: Path, args: list[str], label: str) -> None:
+    """Broadcast to every node of the job (one rank per node), or exit."""
     env = os.environ.copy()
     env["MPIR_CVAR_CH4_OFI_ENABLE_MULTI_NIC_STRIPING"] = "1"
     env["MPIR_CVAR_CH4_OFI_MAX_NICS"] = "4"
+    cmd = ["mpiexec", "-ppn", "1", "--cpu-bind", "numa", str(bcast_bin), *args]
+    _vlog(f"  [weight-stage] {shlex.join(cmd)}")
+    t0 = time.monotonic()
+    if subprocess.run(cmd, env=env).returncode != 0:
+        print(f"Weight staging failed for {label}.", file=sys.stderr)
+        sys.exit(1)
+    print(f"Weight staging complete for {label} ({time.monotonic() - t0:.1f}s).", file=sys.stderr)
+
+
+def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float | None:
+    """Compile bcast (if needed) and broadcast model weights to node-local dirs.
+
+    Runs the copies of a staging plan (see staging.plan_staging), then puts
+    the symlinks for shards placed outside the primary stage dir on every
+    node. Returns the total elapsed time in seconds, or None if staging was
+    skipped.
+    """
+    if plan is None:
+        download_missing_weights(config)
+        plan = plan_staging(config)
+    if not plan.copies:
+        print("No model weights to stage.", file=sys.stderr)
+        return None
+
+    bcast_bin = _ensure_bcast()
+    work = Path(config.endpoints_file).resolve().parent / "stage"
+    work.mkdir(parents=True, exist_ok=True)
 
     t_total = time.monotonic()
-    for m in config.models:
-        if not m.model_source:
-            continue
-        source = m.model_source
-        bcast_cmd = ["mpiexec", "-ppn", "1", "--cpu-bind", "numa", str(bcast_bin)]
-        if m.download_weights:
-            bcast_cmd.append("--no-root-write")
-        bcast_cmd.extend([source, dest])
-        print(f"Staging weights: {source} -> {dest}", file=sys.stderr)
-        _vlog(f"  [weight-stage] {shlex.join(bcast_cmd)}")
-        t0 = time.monotonic()
-        result = subprocess.run(bcast_cmd, env=env)
-        if result.returncode != 0:
-            print(f"Weight staging failed for {source}.", file=sys.stderr)
-            sys.exit(1)
-        elapsed = time.monotonic() - t0
-        print(f"Weight staging complete for {source} ({elapsed:.1f}s).", file=sys.stderr)
+    for i, copy in enumerate(plan.copies):
+        args = ["--no-root-write"] if copy.no_root_write else []
+        if copy.dereference:
+            args.append("--dereference")
+        if copy.entries is None:
+            args += [str(copy.source), str(Path(copy.target).parent)]
+        else:
+            listing = work / f"{i}_{copy.source.name}.list"
+            # NUL-terminated (read with tar --null): a name may contain newlines.
+            listing.write_bytes(b"".join(os.fsencode(e) + b"\0" for e in copy.entries))
+            args += ["--files-from", str(listing), str(copy.source), copy.target]
+        print(f"Staging weights: {copy.source} -> {copy.target} ({copy.nbytes / GB:.1f} GB)",
+              file=sys.stderr)
+        _bcast(bcast_bin, args, f"{copy.source} -> {copy.target}")
+
+    for served_dir, links in plan.links.items():
+        # Build the symlinks once on the shared filesystem; bcast copies them as links.
+        tree = work / "links" / Path(served_dir).name
+        shutil.rmtree(tree, ignore_errors=True)
+        tree.mkdir(parents=True)
+        for name, shard in links.items():
+            (tree / name).symlink_to(shard)
+        print(f"Linking {len(links)} shard(s) into {served_dir}", file=sys.stderr)
+        _bcast(bcast_bin, [str(tree), str(Path(served_dir).parent)], f"shard links in {served_dir}")
 
     total_elapsed = time.monotonic() - t_total
     print("All weight staging complete.", file=sys.stderr)
     return total_elapsed
 
 
+_PROBE_TIMEOUT = 5   # seconds per /health request
+_PROBE_THREADS = 32  # concurrent probes per cycle
+
+
+def _probe(opener, endpoint: tuple[str, int]) -> bool:
+    """True if the instance's /health answers 200."""
+    node, port = endpoint
+    try:
+        with opener.open(f"http://{node}:{port}/health", timeout=_PROBE_TIMEOUT) as resp:
+            return resp.status == 200
+    except (urllib.error.URLError, OSError) as exc:
+        _vlog(f"  {node}:{port} not ready: {getattr(exc, 'reason', exc)}")
+        return False
+
+
 def _wait_for_instances(
     endpoints: list[tuple[str, int]],
-    poll_interval: int = 10,
-    timeout: int = 600,
+    poll_interval: float = 10,
+    timeout: int | list[int] = 600,
+    procs: list | None = None,
+    started: list[float] | None = None,
 ) -> list[tuple[str, int]]:
-    """Poll /health on each instance until all respond 200 or timeout expires.
+    """Poll /health on each instance until each is healthy, failed or timed out.
 
-    Returns the list of endpoints that became healthy within the timeout.
+    timeout is in seconds: one value, or one per endpoint, counted from that
+    instance's own start (started: its launch time on time.monotonic(),
+    default now). Probes run concurrently and each result is settled as soon
+    as it arrives; an endpoint whose probe failed is probed again
+    poll_interval later, so a slow probe cannot use up another endpoint's
+    time. An instance times out only when a probe fails after its deadline.
+    procs holds each endpoint's mpiexec process: an instance whose process
+    has exited is failed at once, and processes are checked again when an
+    instance turns healthy and before returning, so a dead instance is never
+    returned. Returns the endpoints that are healthy and still running.
     """
     # Bypass http_proxy env vars — health checks target internal compute nodes.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    ready = set()
-    ready_times: dict[tuple[str, int], float] = {}
+    count = len(endpoints)
+    timeouts = timeout if isinstance(timeout, list) else [timeout] * count
+    procs = procs if procs is not None else [None] * count
     start = time.monotonic()
-    deadline = start + timeout
-    cycle = 0
+    started = started if started is not None else [start] * count
+    deadlines = [s + t for s, t in zip(started, timeouts)]
+    next_probe = [start] * count
+    ready_times: dict[tuple[str, int], float] = {}
+    failed: dict[tuple[str, int], str] = {}
+    inflight: dict = {}  # probe future -> endpoint index
 
-    while time.monotonic() < deadline:
-        cycle += 1
-        newly_ready = []
-        for node, port in endpoints:
-            if (node, port) in ready:
+    def exited(i: int) -> bool:
+        return procs[i] is not None and procs[i].poll() is not None
+
+    def fail_exited() -> None:
+        for i, endpoint in enumerate(endpoints):
+            if endpoint in failed or not exited(i):
                 continue
-            url = f"http://{node}:{port}/health"
-            try:
-                with opener.open(url, timeout=5) as resp:
-                    if resp.status == 200:
-                        elapsed = time.monotonic() - start
-                        ready.add((node, port))
-                        ready_times[(node, port)] = elapsed
-                        newly_ready.append((node, port, elapsed))
-            except (urllib.error.URLError, OSError) as exc:
-                reason = getattr(exc, "reason", exc)
-                _vlog(f"  [poll {cycle}] {node}:{port} not ready: {reason}")
+            node, port = endpoint
+            code = procs[i].returncode
+            when = "after" if ready_times.pop(endpoint, None) is not None else "before"
+            failed[endpoint] = f"exited (code {code}) {when} becoming healthy"
+            print(f"Instance {node}:{port} exited with code {code} {when} becoming healthy",
+                  file=sys.stderr)
 
-        for node, port, elapsed in newly_ready:
-            print(
-                f"Instance {node}:{port} ready in {elapsed:.1f}s "
-                f"({len(ready)}/{len(endpoints)})",
-                file=sys.stderr,
-            )
-
-        if len(ready) == len(endpoints):
-            break
-
-        pending = len(endpoints) - len(ready)
-        elapsed_total = time.monotonic() - start
-        print(
-            f"[poll {cycle}] {len(ready)}/{len(endpoints)} ready, "
-            f"{pending} pending ({elapsed_total:.0f}s elapsed)",
-            file=sys.stderr,
-        )
-        time.sleep(poll_interval)
-
-    not_ready = [(n, p) for n, p in endpoints if (n, p) not in ready]
-    if not_ready:
-        print(
-            f"Warning: Timed out after {timeout}s waiting for instances: "
-            + ", ".join(f"{n}:{p}" for n, p in not_ready),
-            file=sys.stderr,
-        )
+    last_report = start
+    with ThreadPoolExecutor(max_workers=max(1, min(_PROBE_THREADS, count))) as pool:
+        while True:
+            fail_exited()
+            pending = [i for i, ep in enumerate(endpoints) if ep not in ready_times and ep not in failed]
+            if not pending:
+                break
+            now = time.monotonic()
+            busy = set(inflight.values())
+            for i in pending:
+                if i not in busy and now >= next_probe[i]:
+                    inflight[pool.submit(_probe, opener, endpoints[i])] = i
+            if not inflight:
+                time.sleep(max(0.0, min(next_probe[i] for i in pending) - now))
+                continue
+            done, _ = futures_wait(list(inflight), timeout=poll_interval, return_when=FIRST_COMPLETED)
+            now = time.monotonic()
+            for future in done:
+                i = inflight.pop(future)
+                endpoint = endpoints[i]
+                node, port = endpoint
+                if endpoint in failed or endpoint in ready_times:
+                    continue
+                if future.result() and not exited(i):
+                    ready_times[endpoint] = now - started[i]
+                    print(
+                        f"Instance {node}:{port} ready in {ready_times[endpoint]:.1f}s "
+                        f"({len(ready_times)}/{count})",
+                        file=sys.stderr,
+                    )
+                elif now > deadlines[i]:
+                    failed[endpoint] = f"timed out after {timeouts[i]}s"
+                    print(f"Instance {node}:{port} not healthy after {timeouts[i]}s", file=sys.stderr)
+                else:
+                    next_probe[i] = now + poll_interval
+            if now - last_report >= max(poll_interval, 10):
+                last_report = now
+                remaining = count - len(ready_times) - len(failed)
+                print(
+                    f"[wait] {len(ready_times)}/{count} ready, {len(failed)} failed, "
+                    f"{remaining} pending ({now - start:.0f}s elapsed)",
+                    file=sys.stderr,
+                )
+    fail_exited()  # a process may have exited during the last probes
 
     if ready_times:
         print("Instance startup times:", file=sys.stderr)
@@ -295,12 +367,12 @@ def _wait_for_instances(
             if (node, port) in ready_times:
                 print(f"  {node}:{port}  {ready_times[(node, port)]:.1f}s", file=sys.stderr)
             else:
-                print(f"  {node}:{port}  timed out", file=sys.stderr)
+                print(f"  {node}:{port}  {failed[(node, port)]}", file=sys.stderr)
         times = list(ready_times.values())
         avg = sum(times) / len(times)
         print(f"  Average: {avg:.1f}s (min {min(times):.1f}s, max {max(times):.1f}s)", file=sys.stderr)
 
-    return [(n, p) for n, p in endpoints if (n, p) in ready]
+    return [ep for ep in endpoints if ep in ready_times]
 
 
 _POPEN_MAX_RETRIES = 8
@@ -325,6 +397,157 @@ def _popen_with_retry(cmd: list[str]) -> subprocess.Popen:
     raise RuntimeError("unreachable")  # pragma: no cover
 
 
+@dataclass
+class Instance:
+    """Placement of one vLLM instance."""
+    model: ModelConfig
+    index: int                       # instance number within its model
+    nodes: list[str]                 # nodes[0] runs the API server
+    port: int
+    ze_affinity_mask: str | None     # tile slice; None for multi-node instances
+
+
+def plan_instances(config: AegisConfig, nodes: list[str]) -> list[Instance]:
+    """Assign every instance its nodes, port and tile slice.
+
+    Instances smaller than a node are packed instances_per_node to a node,
+    each on its own slice of tiles_per_instance tiles and its own port.
+    Instances of k whole nodes get k consecutive nodes. Each model starts
+    on a fresh node.
+    """
+    plan = []
+    node_offset = 0
+    for m in config.models:
+        tiles, npi, iph = m.tiles_per_instance, m.nodes_per_instance, m.instances_per_node
+        for j in range(m.instances):
+            if npi > 1:
+                start = node_offset + j * npi
+                plan.append(Instance(m, j, nodes[start:start + npi], config.port_start, None))
+            else:
+                slot = j % iph
+                mask = ",".join(str(t) for t in range(slot * tiles, (slot + 1) * tiles))
+                node = nodes[node_offset + j // iph]
+                plan.append(Instance(m, j, [node], config.port_start + slot, mask))
+        node_offset += m.nodes_needed
+    return plan
+
+
+def _vllm_args(items: list) -> list[str]:
+    """extra_vllm_args as shell-quoted words for the instance script.
+
+    Each item is one argument (numbers are converted), so a JSON value stays
+    whole. An option item that contains spaces (e.g. "--max-model-len 4096")
+    is split shell-style, as the template's unquoted rendering used to do.
+    """
+    words = []
+    for item in map(str, items):
+        if item.startswith("-") and any(c.isspace() for c in item):
+            words.extend(shlex.split(item))
+        else:
+            words.append(item)
+    return [shlex.quote(w) for w in words]
+
+
+def _model_template_vars(config: AegisConfig, m: ModelConfig) -> dict:
+    """Template variables a model's instance and preflight scripts share.
+
+    Values that land in shell words (model name, served path, hub cache,
+    dtype, apptainer image, conda archive, extra args, env values) are
+    shell-quoted here; hf_home is escaped for the double quotes it sits in.
+    """
+    path, cache = served_path(m, config.stage_dirs), hub_cache(m)
+    return dict(
+        model=shlex.quote(m.model),
+        tensor_parallel_size=m.tensor_parallel_size,
+        pipeline_parallel_size=m.pipeline_parallel_size,
+        hf_home=re.sub(r'([\\"$`])', r"\\\1", config.hf_home),  # inside double quotes
+        extra_vllm_args=_vllm_args(m.extra_vllm_args),
+        env={k: shlex.quote(v) for k, v in m.env.items()},
+        dtype=shlex.quote(m.dtype) if m.dtype else None,
+        enforce_eager=m.enforce_eager,
+        trust_remote_code=m.trust_remote_code,
+        numa=m.numa,
+        prewarm=m.prewarm,
+        conda_env=config.conda_env,
+        conda_archive=shlex.quote(f"/tmp/{Path(config.conda_env).name}") if config.conda_env else None,
+        frameworks_module=config.frameworks_module,
+        apptainer_image=config.apptainer_image,
+        apptainer_path=shlex.quote(f"/tmp/{Path(config.apptainer_image).name}") if config.apptainer_image else None,
+        hf_hub_offline=bool(m.model_source),
+        serve_path=shlex.quote(path) if path else None,
+        hub_cache=shlex.quote(cache) if cache else None,
+        modelinfo_cache_script=str(_project_root() / "tools" / "vllm_build_all_modelinfo_caches.py"),
+    )
+
+
+PREFLIGHT_TIMEOUT = 900  # seconds
+
+
+def preflight_env(config: AegisConfig) -> None:
+    """Check each model's environment on one node, before the weights are staged.
+
+    Renders preflight.sh.j2 (the instance script's environment followed by
+    the checks) and runs it with mpiexec on the first node: it records the
+    module list and /opt/aurora contents, imports torch and vLLM, registers
+    vLLM's plugins as vLLM does, and counts the XPU tiles. Script and log
+    stay in the run directory. Exits with the log's tail when a check fails.
+    """
+    node = _get_allocated_nodes()[0]
+    run_dir = Path(config.endpoints_file).resolve().parent
+    run_dir.mkdir(parents=True, exist_ok=True)
+    template = _get_template_env().get_template("preflight.sh.j2")
+    for m in config.models:
+        if m.nodes_per_instance > 1:
+            tiles = GPUS_PER_NODE
+        else:
+            tiles = min(m.instances, m.instances_per_node) * m.tiles_per_instance
+        script = run_dir / f"preflight_{m.model.replace('/', '_')}.sh"
+        variables = {**_model_template_vars(config, m), "prewarm": []}
+        script.write_text(template.render(**variables, port=config.port_start, preflight_tiles=tiles))
+        script.chmod(0o755)
+        log = script.with_suffix(".log")
+        cmd = ["mpiexec", "-n", "1", "--host", node, str(script)]
+        print(f"Preflight for {m.model} on {node} (log: {log})", file=sys.stderr)
+        _vlog(f"  [preflight] {shlex.join(cmd)}")
+        t0 = time.monotonic()
+        with open(log, "w") as out:
+            try:
+                rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT,
+                                    timeout=PREFLIGHT_TIMEOUT).returncode
+            except subprocess.TimeoutExpired:
+                rc = None
+        lines = log.read_text().splitlines()
+        if rc != 0:
+            reason = f"timed out after {PREFLIGHT_TIMEOUT}s" if rc is None else f"failed (exit code {rc})"
+            print(f"Error: preflight for {m.model} {reason}. Last lines of {log}:", file=sys.stderr)
+            for line in lines[-25:]:
+                print(f"  {line}", file=sys.stderr)
+            sys.exit(1)
+        versions = next((line for line in reversed(lines) if line.startswith("python ")), "")
+        print(f"Preflight passed for {m.model} in {time.monotonic() - t0:.0f}s: {versions}",
+              file=sys.stderr)
+
+
+def _start_heartbeat(config: AegisConfig, endpoints: list[tuple[str, int]],
+                     endpoint_models: dict[tuple[str, int], str], log) -> subprocess.Popen:
+    """Start the heartbeat/registry process for these endpoints."""
+    args = [sys.executable, "-m", "aegis.heartbeat", "--registry-port", str(config.registry_port)]
+    for node, port in endpoints:
+        args.append(f"vllm-{node}-{port}:{node}:{port}:{endpoint_models[(node, port)]}")
+    _vlog(f"  [heartbeat] {shlex.join(args)}")
+    return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+
+
+def _master_port(config: AegisConfig) -> int:
+    """torch.distributed port on node 0 of multi-node instances.
+
+    The first port above the API ports Aegis can assign on a node
+    (port_start .. port_start+11), skipping the registry port.
+    """
+    port = config.port_start + GPUS_PER_NODE
+    return port + 1 if port == config.registry_port else port
+
+
 def launch_instances(
     config: AegisConfig,
     staging_times: dict[str, float] | None = None,
@@ -340,137 +563,91 @@ def launch_instances(
         )
         sys.exit(1)
 
-    # Create a log directory on the launch node under $TMPDIR.
-    log_dir = Path(os.environ.get("TMPDIR", "/tmp")) / "aegis-logs"
+    # Scripts and logs go into the run directory (the endpoints file's, which
+    # embeds the run id, e.g. local_runs/20250328_192000/) on the shared
+    # filesystem, so they outlive the job, and are kept for debugging.
+    run_dir = Path(config.endpoints_file).resolve().parent
+    log_dir = run_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    # Write temp files into the same run directory as the endpoints file so all
-    # per-run artifacts are co-located. endpoints_file is an absolute path that
-    # already embeds the timestamped run_id (e.g. local_runs/20250328_192000/).
-    shared_tmpdir = str(Path(config.endpoints_file).resolve().parent)
-    os.makedirs(shared_tmpdir, exist_ok=True)
-
-    env = _get_template_env()
-    template = env.get_template("instance.sh.j2")
+    template = _get_template_env().get_template("instance.sh.j2")
 
     endpoints = []
     endpoint_models: dict[tuple[str, int], str] = {}
-    tmp_files = []
-    instance_idx = 0
-    node_offset = 0
+    procs = []
+    started = []  # each instance's launch time, for its own startup deadline
+    timeouts = []
+    master_port = _master_port(config)
 
-    for model_cfg in config.models:
-        npi = model_cfg.nodes_per_instance   # ceil(TP/12); ≥1
-        iph = model_cfg.instances_per_node   # 12//TP when TP<12; else 1
+    for instance_idx, inst in enumerate(plan_instances(config, nodes)):
+        model_cfg, j, port = inst.model, inst.index, inst.port
+        ze_affinity_mask = inst.ze_affinity_mask
+        instance_nodes = inst.nodes
 
-        for j in range(model_cfg.instances):
-            if npi > 1:
-                # Large TP: one instance spans multiple nodes — use all GPUs
-                node_start = node_offset + j * npi
-                instance_nodes = nodes[node_start : node_start + npi]
-                ze_affinity_mask = None
-                port = config.port_start
-            else:
-                # Small TP: pack iph instances per node with GPU sub-slicing
-                node_idx = node_offset + (j // iph)
-                slot_idx = j % iph
-                instance_nodes = [nodes[node_idx]]
-                gpu_start = slot_idx * model_cfg.tensor_parallel_size
-                ze_affinity_mask = ",".join(
-                    str(i) for i in range(gpu_start, gpu_start + model_cfg.tensor_parallel_size)
-                )
-                port = config.port_start + slot_idx
-
-            # Each instance gets its own script (unique port + affinity mask)
-            script_content = template.render(
-                model=model_cfg.model,
-                tensor_parallel_size=model_cfg.tensor_parallel_size,
-                port=port,
-                hf_home=config.hf_home,
-                extra_vllm_args=model_cfg.extra_vllm_args,
-                conda_env=config.conda_env,
-                apptainer_image=config.apptainer_image,
-                ze_affinity_mask=ze_affinity_mask,
-                modelinfo_cache_script=str(
-                    _project_root() / "tools" / "vllm_build_all_modelinfo_caches.py"
-                ),
-            )
-            script_file = tempfile.NamedTemporaryFile(
-                mode="w", suffix=".sh",
-                prefix=f"aegis_{model_cfg.model.replace('/', '_')}_i{j}_",
-                dir=shared_tmpdir, delete=False,
-            )
-            script_file.write(script_content)
-            script_file.close()
-            os.chmod(script_file.name, 0o755)
-            tmp_files.append(script_file.name)
-
-            head_node = instance_nodes[0]
-            endpoints.append((head_node, port))
-            endpoint_models[(head_node, port)] = model_cfg.model
-
-            af_msg = f" ZE_AFFINITY_MASK={ze_affinity_mask}" if ze_affinity_mask else ""
-            _vlog(f"  [instance {instance_idx}] {model_cfg.model} "
-                  f"node={head_node} port={port}{af_msg}")
-
-            # Launch via mpiexec — one invocation per instance
-            if npi > 1:
-                hostfile = tempfile.NamedTemporaryFile(
-                    mode="w", suffix=".hosts",
-                    prefix=f"aegis_hosts_i{j}_",
-                    dir=shared_tmpdir, delete=False,
-                )
-                for n in instance_nodes:
-                    hostfile.write(f"{n}\n")
-                hostfile.close()
-                tmp_files.append(hostfile.name)
-                mpi_cmd = [
-                    "mpiexec", "-ppn", "1",
-                    "--hostfile", hostfile.name,
-                    "-o", f"{log_dir}/%r/%h/out.%R",
-                    script_file.name,
-                ]
-            else:
-                mpi_cmd = [
-                    "mpiexec", "-n", "1",
-                    "--host", head_node,
-                    "-o", f"{log_dir}/%r/%h/out.%R",
-                    script_file.name,
-                ]
-
-            _vlog(f"  [mpiexec] {shlex.join(mpi_cmd)}")
-            _popen_with_retry(mpi_cmd)
-
-            instance_idx += 1
-
-        # Advance node_offset by the nodes consumed by this model
-        node_offset += math.ceil(
-            model_cfg.instances * model_cfg.tensor_parallel_size / GPUS_PER_NODE
+        # Each instance gets its own script (unique port + affinity mask)
+        script_content = template.render(
+            **_model_template_vars(config, model_cfg),
+            port=port,
+            nnodes=len(instance_nodes),
+            group_hosts=[n.split(".")[0] for n in instance_nodes],
+            master_port=master_port,
+            ze_affinity_mask=ze_affinity_mask,
         )
+        script_file = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".sh",
+            prefix=f"aegis_{model_cfg.model.replace('/', '_')}_i{j}_",
+            dir=run_dir, delete=False,
+        )
+        script_file.write(script_content)
+        script_file.close()
+        os.chmod(script_file.name, 0o755)
 
-    total_instances = instance_idx
+        head_node = instance_nodes[0]
+        endpoints.append((head_node, port))
+        endpoint_models[(head_node, port)] = model_cfg.model
+        timeouts.append(model_cfg.startup_timeout or config.startup_timeout)
+
+        af_msg = f" ZE_AFFINITY_MASK={ze_affinity_mask}" if ze_affinity_mask else ""
+        _vlog(f"  [instance {instance_idx}] {model_cfg.model} "
+              f"node={head_node} port={port}{af_msg}")
+
+        # Launch via mpiexec — one invocation per instance. A multi-node
+        # instance is one mpiexec over its nodes, so if any node's rank fails
+        # mpiexec (--abort-on-failure, the default) stops the whole instance.
+        # Each node writes the instance's output to <script>.<host>.out/.err.
+        log = f"{log_dir}/{Path(script_file.name).stem}.%h"
+        if len(instance_nodes) > 1:
+            mpi_cmd = [
+                "mpiexec", "-n", str(len(instance_nodes)), "--ppn", "1",
+                "--hosts", ",".join(instance_nodes),
+                "-o", f"{log}.out", "-e", f"{log}.err",
+                script_file.name,
+            ]
+        else:
+            mpi_cmd = [
+                "mpiexec", "-n", "1",
+                "--host", head_node,
+                "-o", f"{log}.out", "-e", f"{log}.err",
+                script_file.name,
+            ]
+        if model_cfg.numa == "none":
+            # mpiexec binds each rank to one hardware thread by default; with
+            # numa: socket0 the script's numactl widens that to socket 0.
+            mpi_cmd[1:1] = ["--cpu-bind", "none"]
+
+        _vlog(f"  [mpiexec] {shlex.join(mpi_cmd)}")
+        procs.append(_popen_with_retry(mpi_cmd))
+        started.append(time.monotonic())
+
+    total_instances = len(endpoints)
     t_wait_start = time.monotonic()
     print(f"Launched {total_instances} instance(s), waiting for health checks...", file=sys.stderr)
 
     # Spawn the heartbeat process which creates the in-memory registry,
     # registers all instances as STARTING, and serves the HTTP query API.
     head_node = nodes[0]
-    heartbeat_args = [
-        sys.executable, "-m", "aegis.heartbeat",
-        "--registry-port", str(config.registry_port),
-    ]
-    for node, port in endpoints:
-        model = endpoint_models[(node, port)]
-        heartbeat_args.append(f"vllm-{node}-{port}:{node}:{port}:{model}")
-
     heartbeat_log = open(log_dir / "heartbeat.log", "w")
-    _vlog(f"  [heartbeat] {shlex.join(heartbeat_args)}")
-    subprocess.Popen(
-        heartbeat_args,
-        stdin=subprocess.DEVNULL,
-        stdout=heartbeat_log,
-        stderr=heartbeat_log,
-    )
+    heartbeat = _start_heartbeat(config, endpoints, endpoint_models, heartbeat_log)
     print(
         f"Heartbeat monitor started. Registry: http://{head_node}:{config.registry_port}  Logs: {log_dir}",
         file=sys.stderr,
@@ -483,14 +660,36 @@ def launch_instances(
     with open(registry_file, "w") as f:
         f.write(registry_url + "\n")
 
-    healthy = _wait_for_instances(endpoints, timeout=config.startup_timeout)
-
-    for path in tmp_files:
-        os.unlink(path)
+    healthy = _wait_for_instances(endpoints, timeout=timeouts, procs=procs, started=started)
 
     if not healthy:
-        print("Error: No instances became healthy.", file=sys.stderr)
+        # Fail fast: stop what was started so the job (or allocation) is freed
+        # instead of idling until walltime. Scripts and logs stay in run_dir.
+        for proc in [*procs, heartbeat]:
+            if proc.poll() is None:
+                proc.terminate()
+        print(
+            f"Error: No instances became healthy. Instance scripts: {run_dir}  Logs: {log_dir}",
+            file=sys.stderr,
+        )
         sys.exit(1)
+
+    # Stop the instances that did not come up (timed out, or exited): a late
+    # one would serve outside the endpoints file, and the heartbeat would
+    # register it. The heartbeat restarts with the healthy instances only.
+    unhealthy = [(ep, proc) for ep, proc in zip(endpoints, procs) if ep not in healthy]
+    if unhealthy:
+        for _, proc in unhealthy:
+            if proc.poll() is None:
+                proc.terminate()
+        print(
+            f"Stopped {len(unhealthy)} instance(s) that did not become healthy: "
+            + ", ".join(f"{n}:{p}" for (n, p), _ in unhealthy),
+            file=sys.stderr,
+        )
+        heartbeat.terminate()
+        heartbeat.wait(timeout=30)
+        heartbeat = _start_heartbeat(config, healthy, endpoint_models, heartbeat_log)
 
     # The heartbeat loop will naturally transition instances from STARTING to
     # HEALTHY once their /health endpoints respond 200 — no separate update needed.
@@ -504,14 +703,19 @@ def launch_instances(
     # Update the 'latest' symlinks in the parent local_runs/ directory so that
     # configs pointing to local_runs/aegis_endpoints.txt always resolve to the
     # most recently completed run without needing any path changes.
+    # A failure here must not end the job (its instances are healthy), e.g.
+    # when two runs in one local_runs/ update the links at the same moment.
     _run_dir = endpoints_file.parent
     _local_runs = _run_dir.parent
     if _local_runs.name == "local_runs":
         for _fname in ("aegis_endpoints.txt", "aegis_registry_url.txt"):
             if (_run_dir / _fname).exists():
                 _link = _local_runs / _fname
-                _link.unlink(missing_ok=True)
-                _link.symlink_to(Path(_run_dir.name) / _fname)
+                try:
+                    _link.unlink(missing_ok=True)
+                    _link.symlink_to(Path(_run_dir.name) / _fname)
+                except OSError as exc:
+                    print(f"Warning: could not update {_link}: {exc}", file=sys.stderr)
 
     total_wait = time.monotonic() - t_wait_start
     total_staging = sum(staging_times.values()) if staging_times else 0.0

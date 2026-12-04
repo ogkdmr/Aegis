@@ -10,12 +10,12 @@
 #PBS -j oe
 
 cd "$PBS_O_WORKDIR"
-mkdir -p {{ run_dir }}
+mkdir -p {{ run_dir | shquote }}
 
 {% if config.aegis_env %}
 module load miniforge3
 eval "$(conda shell.bash hook)"
-conda activate {{ config.aegis_env }}
+conda activate {{ config.aegis_env | shquote }}
 {% endif %}
 export TMPDIR=/tmp
 
@@ -38,24 +38,27 @@ if [ -z "${HF_TOKEN:-}" ]; then
 fi
 
 # --- WRITE CONFIG AND LAUNCH INSTANCES ---
-cat > {{ run_dir }}/.aegis_config.yaml << 'AEGIS_CONFIG_EOF'
+cat > {{ run_dir | shquote }}/.aegis_config.yaml << 'AEGIS_CONFIG_EOF'
 {{ config_yaml }}AEGIS_CONFIG_EOF
 
-aegis launch --config {{ run_dir }}/.aegis_config.yaml
+# Fail fast: if no instance comes up, end the job (freeing the nodes) instead
+# of sleeping until walltime. Scripts and logs stay in the run directory.
+aegis launch --config {{ run_dir | shquote }}/.aegis_config.yaml || exit 1
 
 {% if config.bench %}
 echo "Running benchmark..."
 bench_args=(
-    --model {{ config.models[0].model }}
+    --model {{ config.models[0].model | shquote }}
     --num-prompts {{ config.bench_num_prompts }}
-    --endpoints-file {{ config.endpoints_file }}
+    --endpoints-file {{ config.endpoints_file | shquote }}
 {% if config.conda_env %}
     --conda-env /tmp/conda_env
 {% endif %}
 {% if config.apptainer_image %}
-    --apptainer-image /tmp/{{ config.apptainer_image.split('/')[-1] }}
+    --apptainer-image {{ ("/tmp/" ~ config.apptainer_image.rstrip('/').split('/')[-1]) | shquote }}
 {% endif %}
-)
+{% if config.frameworks_module %}    --frameworks-module {{ config.frameworks_module | shquote }}
+{% endif %})
 aegis bench "${bench_args[@]}"
 echo "Benchmark complete. Exiting."
 {% else %}

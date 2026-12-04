@@ -1,0 +1,43 @@
+# Ergo as one instance over two nodes: TP=4 x PP=6 = 24 tiles, for more KV
+# cache per endpoint (ExaForge #16). Node 0 serves the API; node 1 runs
+# headless vLLM workers. Eager mode until two-node decode graphs are checked.
+#
+#   aegis submit --config configs/ergo_2node.yaml --wait
+account: ModCon
+queue: debug
+walltime: "01:00:00"
+filesystems: flare:home
+frameworks_module: frameworks/2026.1.0
+stage_dirs: [/tmp, /dev/shm]   # every node gets the full 626 GB checkpoint
+
+models:
+  - model: ergo
+    model_source: /lus/flare/projects/ModCon/ogokdemir/models/Ergo
+    instances: 1
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 6
+    env:
+      PYTHONPATH: /home/ogokdemir/ergo/plugin
+      VLLM_WORKER_MULTIPROC_METHOD: spawn
+      TORCH_COMPILE_DISABLE: "1"
+      CCL_PROCESS_LAUNCHER: "None"
+    enforce_eager: true
+    dtype: null
+    trust_remote_code: false
+    numa: none
+    prewarm: []
+    startup_timeout: 2400
+    extra_vllm_args:
+      - --max-model-len
+      - "131072"
+      - --max-num-seqs
+      - "64"
+      - --max-num-batched-tokens
+      - "2048"
+      - --gpu-memory-utilization
+      - "0.95"
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - ergo
+      - --reasoning-parser
+      - ergo

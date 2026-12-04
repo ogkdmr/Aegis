@@ -56,6 +56,8 @@ aegis launch --config config.yaml
 
 All config values can be overridden via CLI flags. CLI flags take precedence over the config file.
 
+Model-level flags (`--model`, `--instances`, `--tensor-parallel-size`, `--pipeline-parallel-size`, `--model-source`, `--download-weights`, `--extra-vllm-args`) replace those settings of the config's model entry, e.g. `--config configs/ergo.yaml --pipeline-parallel-size 6` turns the one-node Ergo instance into a two-node one. With several models in the config they are rejected, since one value cannot fit every model; set them per entry in the `models` list instead.
+
 ```bash
 aegis submit \
     --model meta-llama/Llama-3.3-70B-Instruct \
@@ -140,6 +142,42 @@ aegis submit --config config.yaml --conda-env /path/to/my_vllm_env.tar.gz
 
 Aegis will broadcast the tarball to all nodes and activate the environment before launching vLLM instances.
 
+### Pinning the frameworks module
+
+Instead of a conda pack, pin ALCF's module that ships vLLM for the current Aurora stack. Every instance loads it; nothing is staged for the environment:
+
+```yaml
+frameworks_module: frameworks/2026.1.0
+```
+
+### Large models: Amazon Ergo
+
+Instances may use pipeline parallelism (`tiles = tensor_parallel_size x pipeline_parallel_size`) and span several nodes (a multiple of 12 tiles, run with vLLM's multiprocessing backend). `model_source` may be a plain checkpoint directory, which is staged to node-local storage and served by path. Per-model settings control the environment and the serve flags. [`configs/ergo.yaml`](configs/ergo.yaml) serves the 626 GB Ergo checkpoint as one TP=4 x PP=3 instance per node:
+
+```yaml
+frameworks_module: frameworks/2026.1.0
+stage_dirs: [/tmp, /dev/shm]       # 626 GB > one 504G tmpfs: spread the shards over both
+models:
+  - model: ergo                    # served model name
+    model_source: /lus/flare/projects/ModCon/ogokdemir/models/Ergo   # plain checkpoint dir
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 3      # 12 tiles: one instance per node
+    env: {PYTHONPATH: /home/ogokdemir/ergo/plugin}
+    enforce_eager: true            # decode graphs hang under concurrent long contexts (Ergo-Aurora-Deploy#4)
+    dtype: null                    # omit --dtype
+    trust_remote_code: false
+    numa: none                     # no socket-0 pinning for a 12-tile instance
+    prewarm: []                    # the harmony pre-warm is for gpt-oss
+    startup_timeout: 1800
+    extra_vllm_args: [--enable-auto-tool-choice, --tool-call-parser, ergo, --reasoning-parser, ergo]
+```
+
+With `pipeline_parallel_size: 6` the same model runs as one instance over two nodes ([`configs/ergo_2node.yaml`](configs/ergo_2node.yaml)). All new settings are optional and default to the previous behavior. See [Configuration](docs/configuration.md) for every field, the weight-staging rules and the capacity check.
+
+### Failing fast
+
+Before staging weights, `aegis launch` checks node capacity and runs a preflight on one node (torch, vLLM and plugin imports, XPU tile count, module list). While instances start, one whose process exits is failed at once. If none becomes healthy, the launch stops the instances and exits 1, and the PBS job ends instead of sleeping until walltime. Instance scripts and logs are kept in the run directory.
+
 ## Architecture
 
 ```
@@ -148,15 +186,21 @@ src/aegis/
 ├── config.py           # Config file loading + merging with CLI args
 ├── scheduler.py        # PBS job generation and submission
 ├── launcher.py         # Core orchestration: stage weights, launch instances
+├── staging.py          # Where weights are staged on each node, and whether they fit
 └── templates/
     ├── pbs_job.sh.j2   # Jinja2 template for PBS batch script
-    └── instance.sh.j2  # Jinja2 template for per-node vLLM launch script
+    ├── instance.sh.j2  # Jinja2 template for per-node vLLM launch script
+    └── preflight.sh.j2 # One-node environment check (extends instance.sh.j2)
 ```
 
 ### How it works
 
 1. **`aegis submit`** renders a PBS batch script from a Jinja2 template and submits it via `qsub`. The generated job script calls `aegis launch` inside the allocation.
-2. **`aegis launch`** runs inside a PBS allocation. It optionally stages model weights to local storage using the MPI broadcast tool (`tools/bcast.c`), then launches one `vllm serve` process per instance on the assigned nodes.
+2. **`aegis launch`** runs inside a PBS allocation. It checks that the weights fit the nodes, checks the environment on one node, stages the model weights to node-local storage using the MPI broadcast tool (`tools/bcast.c`), then launches one `vllm serve` per instance (one `mpiexec` per instance, over all of its nodes) and waits for `/health`.
+
+## Engineering journal
+
+[`docs/JOURNAL.md`](docs/JOURNAL.md) records the current status, how to resume work, and a dated log of what was tried, measured and learned.
 
 ## Platform Documentation
 
@@ -167,4 +211,4 @@ Reference documentation for manual setup on each platform:
 
 ## Tools
 
-- **`tools/bcast.c`** — MPI-based tool for efficiently broadcasting model weights to all compute nodes via `tar` streaming.
+- **`tools/bcast.c`** — MPI-based tool for efficiently broadcasting model weights to all compute nodes via `tar` streaming. `--files-from LIST` sends only the listed entries of the source.
