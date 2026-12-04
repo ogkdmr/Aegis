@@ -201,6 +201,18 @@ def validate_config(config: AegisConfig) -> None:
             "frameworks_module must be one module name (letters, digits and . _ + - /), "
             f"got {config.frameworks_module!r}"
         )
+    # Rendered into #PBS directives, which qsub parses: a newline or shell
+    # syntax there would end the directive and run as code in the job.
+    pbs_values = {
+        "account": r"[A-Za-z0-9_.-]*",
+        "queue": r"[A-Za-z0-9_.@-]*",
+        "walltime": r"\d+(:\d{1,2}){0,2}",
+        "filesystems": r"[A-Za-z0-9_.:+-]*",
+    }
+    for key, pattern in pbs_values.items():
+        value = getattr(config, key)
+        if value is not None and not re.fullmatch(pattern, str(value)):
+            raise ValueError(f"{key} {value!r} is not a valid PBS value")
     dirs = config.stage_dirs
     if (not isinstance(dirs, list) or not dirs
             or not all(isinstance(d, str) and d.startswith("/") for d in dirs)):

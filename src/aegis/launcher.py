@@ -2,6 +2,7 @@
 
 import errno
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -414,14 +415,15 @@ def _model_template_vars(config: AegisConfig, m: ModelConfig) -> dict:
     """Template variables a model's instance and preflight scripts share.
 
     Values that land in shell words (model name, served path, hub cache,
-    dtype, apptainer image, extra args, env values) are shell-quoted here.
+    dtype, apptainer image, conda archive, extra args, env values) are
+    shell-quoted here; hf_home is escaped for the double quotes it sits in.
     """
     path, cache = served_path(m, config.stage_dirs), hub_cache(m)
     return dict(
         model=shlex.quote(m.model),
         tensor_parallel_size=m.tensor_parallel_size,
         pipeline_parallel_size=m.pipeline_parallel_size,
-        hf_home=config.hf_home,
+        hf_home=re.sub(r'([\\"$`])', r"\\\1", config.hf_home),  # inside double quotes
         extra_vllm_args=_vllm_args(m.extra_vllm_args),
         env={k: shlex.quote(v) for k, v in m.env.items()},
         dtype=shlex.quote(m.dtype) if m.dtype else None,
@@ -430,6 +432,7 @@ def _model_template_vars(config: AegisConfig, m: ModelConfig) -> dict:
         numa=m.numa,
         prewarm=m.prewarm,
         conda_env=config.conda_env,
+        conda_archive=shlex.quote(f"/tmp/{Path(config.conda_env).name}") if config.conda_env else None,
         frameworks_module=config.frameworks_module,
         apptainer_image=config.apptainer_image,
         apptainer_path=shlex.quote(f"/tmp/{Path(config.apptainer_image).name}") if config.apptainer_image else None,

@@ -1,6 +1,7 @@
 {#- Per-model settings. Unset values reproduce the original launch line.
     The launcher passes model, serve_path, hub_cache, dtype, apptainer_path,
-    extra_vllm_args and env values already shell-quoted. -#}
+    conda_archive, extra_vllm_args and env values already shell-quoted, and
+    hf_home escaped for its double quotes. -#}
 {%- set dtype = dtype | default("bfloat16") -%}
 {%- set enforce_eager = enforce_eager | default(true) -%}
 {%- set trust_remote_code = trust_remote_code | default(true) -%}
@@ -32,7 +33,7 @@ module load hdf5
   flock 9
   if [ ! -f /tmp/conda_env/.setup_complete ]; then
     mkdir -p /tmp/conda_env
-    tar -xzf /tmp/{{ conda_env.split('/')[-1] }} -C /tmp/conda_env
+    tar -xzf {{ conda_archive | default("/tmp/" ~ conda_env.split('/')[-1]) }} -C /tmp/conda_env
     /tmp/conda_env/bin/conda-unpack
     touch /tmp/conda_env/.setup_complete
   fi
