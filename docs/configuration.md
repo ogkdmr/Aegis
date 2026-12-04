@@ -55,19 +55,19 @@ models:
 | `account` | `str` | `""` | PBS account/project. Required for `submit`. |
 | `filesystems` | `str` | `flare:home` | PBS filesystem directive. |
 | `conda_env` | `str` | `None` | Path to a conda-pack tarball to distribute and activate on all nodes. |
-| `frameworks_module` | `str` | `None` | Pinned module that provides vLLM, e.g. `frameworks/2026.1.0`. An alternative to `conda_env`: every instance loads it under its login shell, and nothing is staged for the environment. Cannot be combined with `conda_env` or `apptainer_image`. |
+| `frameworks_module` | `str` | `None` | Pinned module that provides vLLM, e.g. `frameworks/2026.1.0`. An alternative to `conda_env`: every instance loads it under its login shell, and nothing is staged for the environment. Must be one module name (letters, digits, `. _ + - /`). Cannot be combined with `conda_env` or `apptainer_image`. |
 | `apptainer_image` | `str` | `None` | Path to an Apptainer image to distribute and run vLLM from. |
 | `stage_dirs` | `list[str]` | `[/tmp]` | Node-local directories for plain checkpoint directories (see [Weight staging](#weight-staging)). The first is the directory vLLM serves from. |
 | `ram_headroom_gb` | `float` | `200` | Memory (GB, 10^9 bytes) that must stay available after staging into RAM-backed (tmpfs) directories, for vLLM's worker processes and anything else on the node. |
 | `registry_port` | `int` | `8471` | Port for the in-process service registry HTTP API. |
-| `startup_timeout` | `int` | `600` | Seconds to wait for instances to become healthy. A model's own `startup_timeout` overrides it. |
+| `startup_timeout` | `int` | `600` | Seconds to wait for instances to become healthy. A model's own `startup_timeout` (in its `models` entry) overrides it; at the top level it is always this global value, which `--startup-timeout` overrides. |
 | `aegis_env` | `str` | `None` | Path to a conda environment containing the aegis package. Used by `submit` to activate the environment in the PBS script. If not set, `aegis submit` automatically detects the active conda environment it is running in. |
 | `endpoints_file` | `str` | `aegis_endpoints.txt` | Output path for the file listing healthy instance endpoints. |
 | `models` | `list` | `[]` | List of per-model configurations (see below). |
 
 ## Per-Model Settings (ModelConfig)
 
-These fields can appear at the top level (single-model mode) or within entries in the `models` list (multi-model mode). All fields added for large models are optional; their defaults reproduce the original launch line (`numactl --cpunodebind=0 --membind=0 vllm serve <model> --dtype bfloat16 --enforce-eager --trust-remote-code`, plus the harmony pre-warm).
+These fields can appear at the top level (single-model mode) or within entries in the `models` list (multi-model mode). A top-level file without `model:` can hold defaults for a model named with `--model`. All fields added for large models are optional; their defaults reproduce the original launch line (`numactl --cpunodebind=0 --membind=0 vllm serve <model> --dtype bfloat16 --enforce-eager --trust-remote-code`, plus the harmony pre-warm).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -77,9 +77,9 @@ These fields can appear at the top level (single-model mode) or within entries i
 | `pipeline_parallel_size` | `int` | `1` | Pipeline-parallel size (`--pipeline-parallel-size`). An instance uses `tensor_parallel_size x pipeline_parallel_size` tiles. |
 | `model_source` | `str` | `None` | Weights to stage: a plain checkpoint directory (`config.json` at the top, e.g. from `hf download --local-dir`), a Hugging Face cache tree (`models--<org>--<name>`), or anything else vLLM can load. The format is detected; a symlinked `model_source` is followed. |
 | `download_weights` | `bool` | `false` | Download model weights from HuggingFace Hub before staging. |
-| `stage_weights` | `bool` | `true` | Broadcast `model_source` to the nodes. `false` serves it in place: a plain directory by its path, a cache tree through `HF_HUB_CACHE`. |
+| `stage_weights` | `bool` | `true` | Broadcast `model_source` to the nodes. `false` serves it in place: a plain directory by its path, a cache tree through `HF_HUB_CACHE`. It cannot be combined with `download_weights` without a `model_source`: that download lands on the first node only. |
 | `extra_vllm_args` | `list[str]` | `[]` | Additional arguments passed to `vllm serve`, one argument per item (numbers are fine). Items are shell-quoted, so JSON values (e.g. `--compilation-config`) work; an option item with spaces, such as `"--max-model-len 4096"`, is still split into two arguments as before. |
-| `env` | `map` | `{}` | Environment variables exported right before `vllm serve`, after Aegis's own exports (so they can override them). Values are passed verbatim (single-quoted; no shell expansion). Quote booleans: `"1"`, not `true`. |
+| `env` | `map` | `{}` | Environment variables exported right before `vllm serve`, after Aegis's own exports (so they can override them). Values are passed verbatim (single-quoted; no shell expansion). Quote booleans: `"1"`, not `true`. `HF_TOKEN` is not allowed here, because env values are written into the job scripts; use `$HF_TOKEN` or `hf_token`. |
 | `enforce_eager` | `bool` | `true` | Pass `--enforce-eager`. Set `false` to allow graph capture (e.g. XPU decode graphs). |
 | `dtype` | `str` | `bfloat16` | `--dtype` value; `null` omits the flag (vLLM then uses the checkpoint's dtype). |
 | `trust_remote_code` | `bool` | `true` | Pass `--trust-remote-code`. |
