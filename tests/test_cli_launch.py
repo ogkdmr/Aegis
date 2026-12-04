@@ -20,7 +20,8 @@ def _run(tmp_path, *flags, plan_error=None):
             return result
         return f
 
-    with patch.object(cli, "_check_gated_models"), \
+    with patch.object(cli.shutil, "which", return_value="/usr/bin/mpiexec"), \
+         patch.object(cli, "_check_gated_models"), \
          patch.object(cli, "download_missing_weights", side_effect=step("download")), \
          patch.object(cli, "plan_staging", side_effect=step("plan_staging", StagePlan())), \
          patch.object(cli, "check_capacity", side_effect=step("check_capacity", ["/tmp (tmpfs): ..."])), \
@@ -93,3 +94,14 @@ def test_gated_check_is_bounded(tmp_path, monkeypatch):
         cli._check_gated_models(_cfg(tmp_path))
     assert 0 < seen.get("timeout", 1e9) <= 15
 
+
+def test_launch_fails_fast_without_mpiexec(tmp_path, capsys):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("models:\n  - model: m\n")
+    with patch.object(cli.shutil, "which", return_value=None), \
+         patch.object(cli, "_check_gated_models", side_effect=AssertionError("ran a slow step first")), \
+         pytest.raises(SystemExit) as exit_:
+        cli.main(["launch", "--config", str(cfg)])
+    assert exit_.value.code == 1
+    err = capsys.readouterr().err
+    assert "mpiexec" in err and "module" in err

@@ -213,6 +213,11 @@ def cmd_submit(args) -> None:
 
 def cmd_launch(args) -> None:
     """Run inside an existing allocation: stage weights and launch vLLM instances."""
+    if shutil.which("mpiexec") is None:
+        print("Error: mpiexec not found on PATH. aegis launch starts instances with mpiexec "
+              "(PALS); run it from a login shell inside the job (bash -l), or `module load` "
+              "the Aurora environment (e.g. cray-pals, or frameworks) first.", file=sys.stderr)
+        sys.exit(1)
     config = _build_config(args)
 
     if not config.models:
