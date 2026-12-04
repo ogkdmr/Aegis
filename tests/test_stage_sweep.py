@@ -76,6 +76,7 @@ def test_a_sweep_runs_in_order_records_each_run_and_cleans_between(sweep, tmp_pa
     monkeypatch.setattr(sweep, "load_config", lambda path: cfg)
     monkeypatch.setattr(sweep, "plan_staging", lambda c: _plan("/tmp/Ergo", "/dev/shm/Ergo"))
     monkeypatch.setattr(sweep, "check_capacity", lambda plan, c: events.append(f"check {c.stage_streams}") or [])
+    monkeypatch.setattr(sweep, "require_fresh", lambda paths, roots, keep: events.append(f"fresh {' '.join(paths)}"))
     monkeypatch.setattr(sweep, "evict", lambda files: events.append("evict"))
     monkeypatch.setattr(sweep, "stage_weights",
                         lambda c, plan: events.append(f"stage {c.stage_streams}"))
@@ -84,7 +85,8 @@ def test_a_sweep_runs_in_order_records_each_run_and_cleans_between(sweep, tmp_pa
     monkeypatch.setattr(sys, "argv", ["stage_sweep.py", "--config", "c.yaml", "--streams", "4,8",
                                       "--out", str(out), "--keep-last"])
     sweep.main()
-    assert events == ["check 4", "evict", "stage 4", "clean /dev/shm/Ergo /tmp/Ergo", "check 8", "evict", "stage 8"]
+    assert events == ["check 4", "fresh /dev/shm/Ergo /tmp/Ergo", "evict", "stage 4", "clean /dev/shm/Ergo /tmp/Ergo",
+                      "check 8", "fresh /dev/shm/Ergo /tmp/Ergo", "evict", "stage 8"]
     rows = [json.loads(line) for line in out.read_text().splitlines()]
     assert [r["streams"] for r in rows] == [4, 8] and all(r["bytes"] == 2 for r in rows)
     assert cfg.endpoints_file == str(tmp_path / "endpoints.txt")  # its stage/ work dir goes beside --out
@@ -282,3 +284,49 @@ def test_what_a_dereferenced_copy_reads_is_protected(sweep, tmp_path, monkeypatc
     (ckpt / "model-00002-of-00002.safetensors").symlink_to(original)
     cfg = AegisConfig(stage_dirs=[str(node_tmp)], models=[ModelConfig(model="a", model_source=str(ckpt))])
     assert "original.bin" in _sweep_main(sweep, monkeypatch, tmp_path, cfg)
+
+
+def _fresh_here(tmp_path, paths, roots, sources=()):
+    spec = json.dumps({"paths": [str(p) for p in paths], "roots": [str(r) for r in roots],
+                       "sources": [str(x) for x in sources]})
+    env = {**os.environ, "PYTHONPATH": str(TOOL.parents[1] / "src")}
+    return subprocess.run([sys.executable, str(TOOL), "--fresh-here", spec],
+                          capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60)
+
+
+def test_each_node_checks_that_the_targets_are_new(sweep, tmp_path):
+    # Copilot review on PR #8 (P1): cleanup deleted whole targets, so whatever
+    # a target held before the sweep (files, cache snapshots) went too. The
+    # sweep now stages only into targets that do not exist yet on any node.
+    root = tmp_path / "node_tmp"
+    root.mkdir()
+    run = _fresh_here(tmp_path, [root / "Ergo"], [root])
+    assert run.returncode == 0, run.stderr
+    assert not (root / "Ergo").exists()
+    (root / "Ergo").mkdir()
+    (root / "Ergo" / "notes.txt").write_text("not the sweep's")
+    run = _fresh_here(tmp_path, [root / "Ergo"], [root])
+    assert run.returncode == 1 and "already exists" in run.stderr
+    (root / "Link").symlink_to(tmp_path / "missing")  # a dangling link exists too
+    assert _fresh_here(tmp_path, [root / "Link"], [root]).returncode == 1
+    assert _fresh_here(tmp_path, [tmp_path / "elsewhere" / "Ergo"], [root]).returncode == 1  # outside the roots
+
+
+def test_a_sweep_stops_before_staging_if_a_target_exists_on_a_node(sweep, tmp_path, monkeypatch):
+    calls = []
+
+    def mpiexec(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1 if "--fresh-here" in cmd else 0)
+    monkeypatch.setattr(sweep.subprocess, "run", mpiexec)
+    monkeypatch.setattr(sweep, "load_config", lambda path: AegisConfig(stage_dirs=["/tmp"]))
+    monkeypatch.setattr(sweep, "plan_staging", lambda c: _plan("/tmp/Ergo"))
+    monkeypatch.setattr(sweep, "check_capacity", lambda plan, c: [])
+    monkeypatch.setattr(sweep, "stage_weights", lambda c, plan: pytest.fail("staged"))
+    monkeypatch.setattr(sys, "argv", ["stage_sweep.py", "--config", "c.yaml", "--streams", "4",
+                                      "--out", str(tmp_path / "sweep.jsonl")])
+    with pytest.raises(SystemExit, match="already exists on a node"):
+        sweep.main()
+    ((cmd),) = calls
+    assert cmd[:7] == ["mpiexec", "-ppn", "1", sys.executable, str(TOOL), "--fresh-here", cmd[6]]
+    assert json.loads(cmd[6])["paths"] == ["/tmp/Ergo"]

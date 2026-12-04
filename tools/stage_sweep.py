@@ -6,10 +6,11 @@
 For each N in --streams, in that order:
 
 1. plan the staging and check that it fits, as `aegis launch` does
-   (check_capacity), then drop the source files' pages from this node's
-   page cache (posix_fadvise DONTNEED, no root needed), so that every run
-   reads Lustre cold and a later run is not sped up by what an earlier one
-   cached;
+   (check_capacity), and that no target exists yet on any node, so that the
+   cleanup in step 3 deletes only what the sweep made; then drop the source
+   files' pages from this node's page cache (posix_fadvise DONTNEED, no root
+   needed), so that every run reads Lustre cold and a later run is not sped
+   up by what an earlier one cached;
 2. stage the config's models with stage_streams=N through
    aegis.launcher.stage_weights: the same broadcasts to every node of the job
    that `aegis launch` runs;
@@ -179,16 +180,43 @@ def delete_here(paths: list[str], roots: list[str], sources: list[str]) -> int:
     return 0
 
 
+def fresh_here(paths: list[str], roots: list[str], sources: list[str]) -> int:
+    """0 if none of *paths* exists on this node, and refusals() would let them
+    be deleted later: the sweep stages only into new targets, so that it
+    deletes nothing it did not make."""
+    problems = refusals(paths, roots, sources)
+    problems += [f"{p} already exists" for p in paths if (d := _as_deleted(p)) and os.path.lexists(d)]
+    if problems:
+        print(f"{os.uname().nodename}: " + "\n".join(problems), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _on_every_node(mode: str, paths: list[str], roots: list[str], sources: list[str]) -> int:
+    """Run this tool in *mode* (--fresh-here, --delete-here) once on every node of the job."""
+    spec = json.dumps({"paths": paths, "roots": roots, "sources": sources})
+    cmd = ["mpiexec", "-ppn", "1", sys.executable, str(Path(__file__).resolve()), mode, spec]
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
+
+
+def require_fresh(paths: list[str], roots: list[str], sources: list[str]) -> None:
+    """Exit unless *paths* are new on every node (fresh_here() there)."""
+    if _on_every_node("--fresh-here", paths, roots, sources) != 0:
+        raise SystemExit("refusing to sweep: a target already exists on a node, or may not be deleted (see "
+                         "above). The sweep stages only into new targets, so that its cleanup deletes nothing "
+                         "it did not make: remove them, or set other stage_dirs.")
+
+
 def clean(paths: list[str], roots: list[str], sources: list[str]) -> None:
     """Delete *paths* on every node of the job: each node runs delete_here(),
     which checks them against its own filesystem first."""
-    spec = json.dumps({"paths": paths, "roots": roots, "sources": sources})
-    cmd = ["mpiexec", "-ppn", "1", sys.executable, str(Path(__file__).resolve()), "--delete-here", spec]
-    if subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode != 0:
+    if _on_every_node("--delete-here", paths, roots, sources) != 0:
         raise SystemExit(f"cleaning failed on a node, for {paths}")
 
 
 def main() -> int | None:
+    if sys.argv[1:2] == ["--fresh-here"]:  # require_fresh() runs this on every node
+        return fresh_here(**json.loads(sys.argv[2]))
     if sys.argv[1:2] == ["--delete-here"]:  # clean() runs this on every node
         return delete_here(**json.loads(sys.argv[2]))
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -220,6 +248,7 @@ def main() -> int | None:
               sep="\n", flush=True)
         protected = protected_paths(config, plan)
         paths = staged_paths(plan, roots, protected)
+        require_fresh(paths, roots, protected)
         files = source_files(plan)
         before = cached_gb()
         evict(files)
