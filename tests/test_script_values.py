@@ -56,3 +56,14 @@ def test_hf_home_reaches_the_instance_verbatim(tmp_path, monkeypatch):
     cfg = AegisConfig(hf_home=hf_home, models=[ModelConfig(model="m", tensor_parallel_size=4)])
     (inst,) = run_launch(cfg, fake_nodes(1), tmp_path / "launch", monkeypatch)["launched"]
     assert run_with_stubs(inst["script"], tmp_path)["env"]["HF_HOME"] == hf_home
+
+
+@pytest.mark.parametrize("field,value", [
+    ("port_start", "8000; id"), ("port_start", 70000), ("registry_port", "8471 x"),
+    ("bench_num_prompts", "100; id"), ("bench_num_prompts", 0), ("port_start", True),
+])
+def test_numbers_rendered_into_scripts_are_validated(field, value):
+    # --port, --num-prompts (inside the PBS bench array) and the registry port
+    # are rendered as bare words; a YAML string there would be shell syntax.
+    with pytest.raises(ValueError, match=field):
+        validate_config(AegisConfig(**{field: value}))

@@ -213,6 +213,13 @@ def validate_config(config: AegisConfig) -> None:
         value = getattr(config, key)
         if value is not None and not re.fullmatch(pattern, str(value)):
             raise ValueError(f"{key} {value!r} is not a valid PBS value")
+    # Rendered as bare words (--port, the bench's --num-prompts, the registry port).
+    for key, low, high in (("port_start", 1, 65535 - GPUS_PER_NODE - 1), ("registry_port", 1, 65535),
+                           ("bench_num_prompts", 1, None)):
+        value = getattr(config, key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < low or (high and value > high):
+            raise ValueError(f"{key} must be an integer from {low}" + (f" to {high}" if high else " up")
+                             + f", got {value!r}")
     dirs = config.stage_dirs
     if (not isinstance(dirs, list) or not dirs
             or not all(isinstance(d, str) and d.startswith("/") for d in dirs)):
