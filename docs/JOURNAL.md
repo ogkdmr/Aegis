@@ -13,13 +13,14 @@ Read this before working on the `ergo-support` branch, and append to it after. E
 **Where.** Branch `ergo-support` of `ogkdmr/Aegis` in the worktree `~/wt/aegis-ergo` (based on main `3ee0bd2`). Draft PR: https://github.com/ogkdmr/Aegis/pull/7. Do not modify `~/phd/Aegis`: ExaForge's env imports it as an editable install.
 
 **State.**
-- Implemented and unit-tested (`pytest`: 245 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
+- Implemented and unit-tested (`pytest`: 250 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
 - Reviews found and fixed:
   - eight problems from an independent review;
   - seven from GitHub Copilot's inline review of PR #7;
   - seven more from Copilot's PR-conversation reviews;
   - two from Copilot's round 4;
-  - four from round 5, plus the leftover values from main that its audit had listed.
+  - four from round 5, plus the leftover values from main that its audit had listed;
+  - two from round 6.
 
   See the 2026-12-03 review entry and the Copilot entries below.
 - Defaults reproduce main's rendered scripts byte for byte (`tests/golden/`). There are two intended exceptions:
@@ -269,4 +270,22 @@ Golden renders are unchanged apart from one comment that no longer interpolates 
 **Audit state.** Every value in `src/aegis/templates/` is now quoted (in Python or with `shquote`), validated, escaped for its quoting context, or an integer or system-provided host name. The embedded config sits in a quoted heredoc, and PyYAML indents continuation lines, so a value cannot end it early.
 
 **Still to do before merge.** Fast-forward `~/wt/aegis-ergo` once jobs 9159328 and 9159338 are done. Then re-run one staging job at HEAD: the bcast changes (posix_spawn, `--null`) are tested only as one-rank jobs on a login node.
+
+## 2026-12-04: Copilot round 6 on PR #7, two more fixes
+Round 6 (04:54Z, HEAD `08a4894`) found two P2s, both in code this PR adds, and both valid. The work was again done in the separate clone, because the 2-node job 9159396 will launch from `~/wt/aegis-ergo`. Each fix is one commit with a regression test that fails on the previous code; the suite went from 245 to 250.
+
+1. **Health probes could starve later instances** (`399c047`).
+   - Before: probes ran one after another against a shared deadline that was checked before each probe. Slow probes (up to 5 s each) could use up a later endpoint's timeout, so a healthy instance was failed unprobed and then terminated.
+   - Now: each cycle probes all pending endpoints concurrently (up to 32 at a time, 5 s per request), then settles them. An instance times out only after that cycle's probe has failed. Each deadline counts from the instance's own launch time.
+   - Tests: `test_fail_fast.py::test_slow_probe_does_not_time_out_a_healthy_instance` and `::test_each_instance_gets_its_own_deadline_from_its_own_start`.
+   - `test_timeout_still_applies_without_procs` hard-coded the old loop's calls to `monotonic()`. It now uses a clock that advances on each sleep, and it checks the exact number of cycles.
+2. **Shards symlinked from outside a plain checkpoint dangled after staging** (`890eedb`).
+   - Before: tar sent such links as links, and they were sized as 0 bytes.
+   - Now: top-level entries that are, or contain, links resolving outside the checkpoint go into their own list copy with `tar --dereference`, a new bcast `--dereference` flag. They are sized by their targets and placed over `stage_dirs` like other shards. In-tree links stay links.
+   - The new test also caught a capacity overcount. Since round 1, `tree_bytes` follows a symlink given as its root, so an in-tree link entry was sized as its target although tar sends just the link; it now counts 0.
+   - HF cache trees are unchanged: their snapshot links point inside the tree.
+   - I verified end to end with the real bcast: the linked shard arrives as a regular file with the target's bytes, and the in-tree alias stays a link.
+   - Tests: `test_staging.py::test_shards_linked_from_outside_the_checkpoint_are_dereferenced`, `::test_linked_shards_are_placed_like_other_shards` and `test_bcast.py::test_dereference_copies_the_link_target`.
+
+**Stopping rule (coordinator).** If the next Copilot review finds no new P1 or P2 in this PR's code, the PR is merged.
 
