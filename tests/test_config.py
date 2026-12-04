@@ -247,3 +247,18 @@ def test_top_level_model_keys_with_a_models_list_warn(tmp_path, capsys):
     assert c.models[0].numa == "socket0"
     err = capsys.readouterr().err
     assert "ignoring top-level model setting(s)" in err and "env, numa" in err
+
+
+@pytest.mark.parametrize("module", ["frameworks/2026.1.0; touch /tmp/pwned", "frameworks $(id)",
+                                    "frameworks`id`", "-frameworks", "a b"])
+def test_frameworks_module_must_be_one_module_name(module):
+    # Copilot review on PR #7: the value is rendered into `module load ...`
+    # and the PBS bench line, so shell syntax in it would run in the job.
+    with pytest.raises(ValueError, match="frameworks_module must be one module name"):
+        validate_config(AegisConfig(frameworks_module=module))
+
+
+@pytest.mark.parametrize("module", ["frameworks/2026.1.0", "oneapi/release/2026.1.0",
+                                    "gcc-runtime/14.3.0-pzdp6un", "mpich/prd/5.0.0.aurora_test.87e2045"])
+def test_real_module_names_are_accepted(module):
+    validate_config(AegisConfig(frameworks_module=module))

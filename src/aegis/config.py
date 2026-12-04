@@ -193,6 +193,13 @@ def validate_config(config: AegisConfig) -> None:
         raise ValueError(
             "frameworks_module is an alternative to conda_env and apptainer_image; set only one"
         )
+    # It is rendered into `module load ...` in shell scripts, so allow only
+    # what Lmod module names use.
+    if config.frameworks_module and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._+/-]*", config.frameworks_module):
+        raise ValueError(
+            "frameworks_module must be one module name (letters, digits and . _ + - /), "
+            f"got {config.frameworks_module!r}"
+        )
     dirs = config.stage_dirs
     if (not isinstance(dirs, list) or not dirs
             or not all(isinstance(d, str) and d.startswith("/") for d in dirs)):
