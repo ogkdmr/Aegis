@@ -250,9 +250,14 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
         free(mount_of(d, mounts))
     staged: dict[str, Path] = {}  # target dir -> source staged there
     for m in config.models:
-        if not m.model_source or not m.stage_weights:
+        if not m.model_source:
             continue
         source = source_path(m)
+        if not m.stage_weights:
+            # Served in place: nothing to copy, but a source in RAM (tmpfs)
+            # still leaves less memory, so its mount joins the RAM check.
+            account(str(source), 0)
+            continue
         if not source.exists():
             raise StagingError(f"{m.model}: model_source {source} does not exist")
         plain = checkpoint_format(source) == "plain"

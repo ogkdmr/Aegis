@@ -475,3 +475,26 @@ def test_file_lists_are_nul_separated(tmp_path, node):
     listed = Path(primary_args[1]).read_bytes()
     assert listed == b"".join(os.fsencode(e) + b"\0" for e in plan.copies[0].entries)
     assert "evil\n.." in plan.copies[0].entries and ".." not in plan.copies[0].entries
+
+
+def test_unstaged_source_in_ram_still_gets_the_headroom_check(tmp_path, node):
+    # Copilot review on PR #7: stage_weights: false left a tmpfs-resident
+    # source (e.g. /dev/shm/Ergo) out of the plan, so MemAvailable was never
+    # compared with ram_headroom_gb.
+    import shutil as sh
+    source = Path(node["shm"]) / "Ergo"
+    sh.move(str(make_ergo(tmp_path / "build")), str(source))
+    cfg = _ergo_config(source, [node["tmp"]], stage_weights=False)
+    low = tmp_path / "meminfo_low"
+    low.write_text(f"MemAvailable: {100 * GB // 1024} kB\n")
+    plan = plan_staging(cfg, node["mounts"])
+    assert plan.copies == []
+    with pytest.raises(StagingError, match=r"below ram_headroom_gb \(200 GB\)"):
+        check_capacity(plan, cfg, node["mounts"], str(low))
+
+
+def test_unstaged_source_on_disk_skips_the_headroom_check(tmp_path, node):
+    low = tmp_path / "meminfo_low"
+    low.write_text(f"MemAvailable: {10 * GB // 1024} kB\n")
+    cfg = _ergo_config(make_ergo(tmp_path / "lus"), [node["tmp"]], stage_weights=False)
+    assert check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], str(low)) == []
