@@ -313,3 +313,53 @@ Round 7 (05:39Z, HEAD `d2f667e`) listed nine items. By the coordinator's call th
 
 **Merge gate.** Fast-forward `~/wt/aegis-ergo`, then run the final staging job at this HEAD. It is the first node run of bcast's `posix_spawn`, `--null`, `--dereference` and strict tar status.
 
+## 2026-12-04: concurrent weight staging (`stage_streams`), not yet run on a node
+Branch `concurrent-staging` (worktree `~/wt/aegis-stage-par`, from main `e8704d5`). Staging 1-node Ergo took about 830 s: two broadcasts of about 312 GB, one after the other, each at 0.70 GiB/s (`bcast: Transferred 290.73 GiB in 415.36 seconds`). A broadcast is one `tar` stream reading Lustre. Reading `bcast.c` also shows why one stream is slow: rank 0 reads a whole 1 GiB chunk from tar, then writes it to the extracting tar, so its Lustre reads and tmpfs writes take turns instead of overlapping.
+
+**What was done.** Each commit has tests; the suite went from 259 to 287 (`PYTHONPATH=~/wt/aegis-stage-par/src ~/.conda/envs/exaforge-env/bin/python -m pytest -q`; the `aegis-ergo` env has no pytest).
+1. **`stage_streams`** (`828276a`): a global integer, default 1. It is validated as a positive integer and written into the job's embedded config when not 1, like `stage_dirs`.
+2. **Splitting** (`f8060d0`):
+   - `staging.split_copy()` splits a copy of listed entries into up to N parts by bytes: largest first, each onto the part with the fewest bytes so far, then the fewest entries. So no part is empty, even when entries weigh nothing (links).
+   - Sizes come from `entry_bytes()`, the planner's own rule.
+   - Whole-tree copies stay one stream.
+   - A plain checkpoint for a single stage dir was copied whole, so it could never split. With `stage_streams > 1` it is now listed, through the multi-dir path; the bytes per mount are unchanged.
+   - Ergo with 4 streams gives parts of 77.7-80.9 GB.
+3. **Running the streams** (`846011a`):
+   - Up to N broadcasts run at once, one `mpiexec` each via `Popen`, polled every 0.5 s. A free stream is refilled at once.
+   - Parts start in turns, the first part of every copy and then the second. So Ergo's 4 streams fill `/tmp` and `/dev/shm` about two each, and an unsplit copy (an HF tree) starts in the first wave.
+   - Each broadcast is reported as it finishes, with its rate, then the total time and the aggregate GB/s.
+   - A failure names the broadcast, terminates the others (kill after 30 s), starts no more, and exits 1. Ctrl-C does the same. The links go out after every copy.
+   - Concurrent `mpiexec` get stdin from `/dev/null`.
+   - With N = 1 the old sequential loop runs.
+4. **Docs and configs** (`596bde0`): `stage_streams: 4` in both Ergo configs, a first guess. `test_docs` now ties the documented examples to `configs/ergo.yaml`.
+5. **Review fixes.** An independent review found no high-severity bugs and led to four commits:
+   - `716398e`: unique labels when a dir has a plain and a dereferenced copy.
+   - `9cf3c71`: a second Ctrl-C during the grace period still kills every stream. The grace-period test had not proved there was one.
+   - `e1fd082`: the real-bcast test now provably overlaps four extractions, plus tests for a stream that cannot start and for resident parts.
+   - `825d0f1`: a docs fix, since symlinked directory sources split too.
+
+**Shared target dirs.** Nothing in `bcast.c` races:
+- `make_dirs` tolerates `EEXIST`.
+- Nothing checks for or cleans up an existing dir.
+- The parts' tar members are disjoint top-level entries.
+- The target dir itself is not a member, so no tar restores its metadata. Only the links tree carries it, and that runs last.
+
+`test_bcast.py::test_concurrent_listed_copies_into_one_dir` runs four real bcasts into one new dir. A stub tar makes them extract at once (all four extracting for about 0.3 s together), and the test fails if `make_dirs` stops tolerating `EEXIST`.
+
+**Verified on the login node.** With N = 1, a mocked run of seven plans on main and on this branch gave identical commands, MPI env, listings, stderr and return values (20 broadcasts). The new tests fail on mutated code: no cap, no grace period, no termination, links before the end, plan order, an empty part, no single-dir listing, colliding labels.
+
+**Not verified: anything on a compute node.** That includes:
+- several `mpiexec` at once in one job under PALS;
+- the real throughput;
+- SIGTERM reaching bcast through `mpiexec`;
+- whether PALS tears down an app whose `mpiexec` was SIGKILLed.
+
+**Next.**
+1. One 1-node Ergo job sweeping `stage_streams` over 1, 2, 4 and 8. Record the wall time, the aggregate GB/s and the node's memory.
+2. Put the best value into both Ergo configs, and update the docs examples (`test_docs` checks they match).
+
+Watch for:
+- **NUMA placement.** With `--cpu-bind numa`, each stream's single rank per node probably lands on the same NUMA domain, with its two tars: about 3 busy processes per stream on socket 0. Check with `--cpu-bind verbose,numa` if the rate stops scaling.
+- **Memory.** Each stream holds 1 GiB per node while staging.
+
+Follow-ups: double-buffering in `bcast.c` (one stream overlapping its read and write), and splitting HF cache trees by blob. Both are untouched here.
