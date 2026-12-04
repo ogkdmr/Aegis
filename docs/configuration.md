@@ -59,6 +59,7 @@ models:
 | `apptainer_image` | `str` | `None` | Path to an Apptainer image to distribute and run vLLM from. |
 | `stage_dirs` | `list[str]` | `[/tmp]` | Node-local directories for plain checkpoint directories (see [Weight staging](#weight-staging)). The first is the directory vLLM serves from. |
 | `ram_headroom_gb` | `float` | `200` | Memory (GB, 10^9 bytes) that must stay available after staging into RAM-backed (tmpfs) directories, for vLLM's worker processes and anything else on the node. |
+| `stage_streams` | `int` | `1` | Weight broadcasts to run at once (see [Weight staging](#weight-staging)). Each holds a 1 GiB buffer on every node while it runs. `1` broadcasts the copies one after the other, as before. |
 | `registry_port` | `int` | `8471` | Port for the in-process service registry HTTP API. |
 | `startup_timeout` | `int` | `600` | Seconds to wait for instances to become healthy. A model's own `startup_timeout` (in its `models` entry) overrides it; at the top level it is always this global value, which `--startup-timeout` overrides. |
 | `aegis_env` | `str` | `None` | Path to a conda environment containing the aegis package. Used by `submit` to activate the environment in the PBS script. If not set, `aegis submit` automatically detects the active conda environment it is running in. |
@@ -124,6 +125,18 @@ stage_dirs: [/tmp, /dev/shm]
 ram_headroom_gb: 200
 ```
 
+**Concurrent streams.** One broadcast reads Lustre as a single `tar` stream, about 0.7 GiB/s on Aurora, so the two halves of Ergo's 626 GB took about 830 s one after the other. With `stage_streams` above 1, Aegis runs that many broadcasts at once, each its own `mpiexec` of `bcast`:
+
+- A copy that lists its entries (a plain checkpoint's files) is split into up to `stage_streams` parts of about equal size, largest entries first, and no part is empty. A plain checkpoint for a single stage dir is then listed too, so it splits the same way. A Hugging Face cache tree or a single file stays one broadcast.
+- The parts are started in turns: the first part of every copy, then the second, and so on. With two stage dirs the streams fill both at once. A new broadcast starts as soon as one finishes.
+- Each broadcast is reported as it finishes, with its time and rate, and then the total time and aggregate GB/s. The shard symlinks are broadcast after every copy is done.
+- If a broadcast fails, Aegis names it, terminates the ones still running, starts no more, and exits 1.
+- Memory: each broadcast holds a 1 GiB buffer on every node while it runs, so `stage_streams: N` uses N GiB per node during staging. It is freed before vLLM starts. Up to 8 is well within `ram_headroom_gb`.
+
+```yaml
+stage_streams: 4   # 4 broadcasts at once: about two per stage dir with [/tmp, /dev/shm]
+```
+
 ## Startup checks and failures
 
 Before staging weights, `aegis launch` runs a preflight on the first node for each model, in the same environment the instances get: it records the module list and `/opt/aurora` contents, imports torch and vLLM, loads and registers vLLM's plugins as vLLM does at startup, and checks that the XPU tiles the node's instances need are visible. The script and log (`preflight_<model>.sh/.log`) stay in the run directory; a failure stops the launch with the log's tail.
@@ -137,6 +150,7 @@ While instances start, an instance whose `mpiexec` exits is failed at once rathe
 ```yaml
 frameworks_module: frameworks/2026.1.0
 stage_dirs: [/tmp, /dev/shm]
+stage_streams: 4
 models:
   - model: ergo
     model_source: /lus/flare/projects/ModCon/ogokdemir/models/Ergo

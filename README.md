@@ -157,6 +157,7 @@ Instances may use pipeline parallelism (`tiles = tensor_parallel_size x pipeline
 ```yaml
 frameworks_module: frameworks/2026.1.0
 stage_dirs: [/tmp, /dev/shm]       # 626 GB > one 504G tmpfs: spread the shards over both
+stage_streams: 4                   # broadcast 4 parts at once, about two per dir (1 GiB per node each)
 models:
   - model: ergo                    # served model name
     model_source: /lus/flare/projects/ModCon/ogokdemir/models/Ergo   # plain checkpoint dir

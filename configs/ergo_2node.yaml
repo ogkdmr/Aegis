@@ -9,6 +9,7 @@ walltime: "01:00:00"
 filesystems: flare:home
 frameworks_module: frameworks/2026.1.0
 stage_dirs: [/tmp, /dev/shm]   # every node gets the full 626 GB checkpoint
+stage_streams: 4               # 4 broadcasts at once, about two per stage dir (see ergo.yaml)
 
 models:
   - model: ergo

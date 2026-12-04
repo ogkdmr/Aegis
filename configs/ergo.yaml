@@ -14,6 +14,10 @@ frameworks_module: frameworks/2026.1.0
 # (and symlinked into /tmp/Ergo). 200 GB of RAM stays free for vLLM's workers.
 stage_dirs: [/tmp, /dev/shm]
 ram_headroom_gb: 200
+# One broadcast reads Lustre at about 0.7 GiB/s (830 s for both halves), so
+# broadcast 4 parts at once, about two per stage dir. Each uses 1 GiB per node
+# while staging. A first guess, to be tuned on a node.
+stage_streams: 4
 
 models:
   - model: ergo                      # the served model name
