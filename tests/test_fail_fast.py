@@ -324,3 +324,39 @@ def test_each_instance_gets_its_own_deadline_from_its_own_start():
         healthy = launcher._wait_for_instances([(NODE, 8000)], poll_interval=10, timeout=[25],
                                                procs=[_proc(None)], started=[95.0])
     assert healthy == [(NODE, 8000)]  # ready at t=120, within 95 + 25
+
+
+def test_fast_failures_retry_while_a_slow_probe_runs():
+    # Copilot review on PR #7: results were settled only after the whole
+    # cycle, so an endpoint healthy after 0.5 s timed out (deadline 1 s)
+    # because another probe took 1.2 s. Real time, about 1.2 s.
+    import time as real_time
+    t0 = real_time.monotonic()
+
+    def open_(url, timeout):
+        if ":8000/" in url:
+            real_time.sleep(1.2)
+            raise urllib.error.URLError("slow")
+        if real_time.monotonic() - t0 < 0.5:
+            raise urllib.error.URLError("refused")
+        resp = MagicMock(status=200)
+        resp.__enter__.return_value = resp
+        return resp
+
+    opener = MagicMock()
+    opener.open.side_effect = open_
+    eps = [(NODE, 8000), (NODE, 8001)]
+    with patch.object(launcher.urllib.request, "build_opener", return_value=opener):
+        healthy = launcher._wait_for_instances(eps, poll_interval=0.05, timeout=[1.0, 1.0],
+                                               procs=[_proc(None), _proc(None)])
+    assert healthy == [(NODE, 8001)]
+
+
+def test_process_that_exits_during_its_last_probe_is_not_returned():
+    # Copilot review on PR #7: the process was checked before the probe but
+    # not before returning, so an instance that died during the final cycle
+    # was returned healthy.
+    proc = MagicMock(returncode=1)
+    proc.poll.side_effect = [None] + [1] * 10  # alive at the first check, then gone
+    healthy, _ = _wait([(NODE, 8000)], ok={8000}, timeout=600, procs=[proc])
+    assert healthy == []

@@ -11,7 +11,7 @@ import tempfile
 import time
 import urllib.request
 import urllib.error
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -271,7 +271,7 @@ def _probe(opener, endpoint: tuple[str, int]) -> bool:
 
 def _wait_for_instances(
     endpoints: list[tuple[str, int]],
-    poll_interval: int = 10,
+    poll_interval: float = 10,
     timeout: int | list[int] = 600,
     procs: list | None = None,
     started: list[float] | None = None,
@@ -280,12 +280,14 @@ def _wait_for_instances(
 
     timeout is in seconds: one value, or one per endpoint, counted from that
     instance's own start (started: its launch time on time.monotonic(),
-    default now). Each cycle probes the pending endpoints concurrently, then
-    settles them, so a slow probe cannot use up another endpoint's time and
-    an instance is never timed out without a probe in that cycle. procs holds
-    each endpoint's mpiexec process: an instance whose process exits is
-    failed at once, also after becoming healthy, so it is not returned.
-    Returns the endpoints that became healthy and are still running.
+    default now). Probes run concurrently and each result is settled as soon
+    as it arrives; an endpoint whose probe failed is probed again
+    poll_interval later, so a slow probe cannot use up another endpoint's
+    time. An instance times out only when a probe fails after its deadline.
+    procs holds each endpoint's mpiexec process: an instance whose process
+    has exited is failed at once, and processes are checked again when an
+    instance turns healthy and before returning, so a dead instance is never
+    returned. Returns the endpoints that are healthy and still running.
     """
     # Bypass http_proxy env vars — health checks target internal compute nodes.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -295,41 +297,49 @@ def _wait_for_instances(
     start = time.monotonic()
     started = started if started is not None else [start] * count
     deadlines = [s + t for s, t in zip(started, timeouts)]
+    next_probe = [start] * count
     ready_times: dict[tuple[str, int], float] = {}
     failed: dict[tuple[str, int], str] = {}
+    inflight: dict = {}  # probe future -> endpoint index
 
     def exited(i: int) -> bool:
         return procs[i] is not None and procs[i].poll() is not None
 
-    cycle = 0
+    def fail_exited() -> None:
+        for i, endpoint in enumerate(endpoints):
+            if endpoint in failed or not exited(i):
+                continue
+            node, port = endpoint
+            code = procs[i].returncode
+            when = "after" if ready_times.pop(endpoint, None) is not None else "before"
+            failed[endpoint] = f"exited (code {code}) {when} becoming healthy"
+            print(f"Instance {node}:{port} exited with code {code} {when} becoming healthy",
+                  file=sys.stderr)
+
+    last_report = start
     with ThreadPoolExecutor(max_workers=max(1, min(_PROBE_THREADS, count))) as pool:
         while True:
-            cycle += 1
-            pending = []
-            for i, endpoint in enumerate(endpoints):
-                if endpoint in failed:
-                    continue
-                node, port = endpoint
-                if exited(i):
-                    code = procs[i].returncode
-                    if endpoint in ready_times:  # healthy, then died while others were starting
-                        del ready_times[endpoint]
-                        failed[endpoint] = f"exited (code {code}) after becoming healthy"
-                        print(f"Instance {node}:{port} exited with code {code} after becoming healthy",
-                              file=sys.stderr)
-                    else:
-                        failed[endpoint] = f"exited (code {code})"
-                        print(f"Instance {node}:{port} exited with code {code} before becoming healthy",
-                              file=sys.stderr)
-                elif endpoint not in ready_times:
-                    pending.append(i)
-
-            results = list(pool.map(lambda i: _probe(opener, endpoints[i]), pending))
+            fail_exited()
+            pending = [i for i, ep in enumerate(endpoints) if ep not in ready_times and ep not in failed]
+            if not pending:
+                break
             now = time.monotonic()
-            for i, ok in zip(pending, results):
+            busy = set(inflight.values())
+            for i in pending:
+                if i not in busy and now >= next_probe[i]:
+                    inflight[pool.submit(_probe, opener, endpoints[i])] = i
+            if not inflight:
+                time.sleep(max(0.0, min(next_probe[i] for i in pending) - now))
+                continue
+            done, _ = futures_wait(list(inflight), timeout=poll_interval, return_when=FIRST_COMPLETED)
+            now = time.monotonic()
+            for future in done:
+                i = inflight.pop(future)
                 endpoint = endpoints[i]
                 node, port = endpoint
-                if ok:
+                if endpoint in failed or endpoint in ready_times:
+                    continue
+                if future.result() and not exited(i):
                     ready_times[endpoint] = now - started[i]
                     print(
                         f"Instance {node}:{port} ready in {ready_times[endpoint]:.1f}s "
@@ -339,16 +349,17 @@ def _wait_for_instances(
                 elif now > deadlines[i]:
                     failed[endpoint] = f"timed out after {timeouts[i]}s"
                     print(f"Instance {node}:{port} not healthy after {timeouts[i]}s", file=sys.stderr)
-
-            remaining = count - len(ready_times) - len(failed)
-            if not remaining:
-                break
-            print(
-                f"[poll {cycle}] {len(ready_times)}/{count} ready, {len(failed)} failed, "
-                f"{remaining} pending ({now - start:.0f}s elapsed)",
-                file=sys.stderr,
-            )
-            time.sleep(poll_interval)
+                else:
+                    next_probe[i] = now + poll_interval
+            if now - last_report >= max(poll_interval, 10):
+                last_report = now
+                remaining = count - len(ready_times) - len(failed)
+                print(
+                    f"[wait] {len(ready_times)}/{count} ready, {len(failed)} failed, "
+                    f"{remaining} pending ({now - start:.0f}s elapsed)",
+                    file=sys.stderr,
+                )
+    fail_exited()  # a process may have exited during the last probes
 
     if ready_times:
         print("Instance startup times:", file=sys.stderr)
