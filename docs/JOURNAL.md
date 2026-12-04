@@ -13,12 +13,13 @@ Read this before working on the `ergo-support` branch, and append to it after. E
 **Where.** Branch `ergo-support` of `ogkdmr/Aegis` in the worktree `~/wt/aegis-ergo` (based on main `3ee0bd2`). Draft PR: https://github.com/ogkdmr/Aegis/pull/7. Do not modify `~/phd/Aegis`: ExaForge's env imports it as an editable install.
 
 **State.**
-- Implemented and unit-tested (`pytest`: 218 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
+- Implemented and unit-tested (`pytest`: 245 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
 - Reviews found and fixed:
   - eight problems from an independent review;
   - seven from GitHub Copilot's inline review of PR #7;
   - seven more from Copilot's PR-conversation reviews;
-  - two from Copilot's round 4.
+  - two from Copilot's round 4;
+  - four from round 5, plus the leftover values from main that its audit had listed.
 
   See the 2026-12-03 review entry and the Copilot entries below.
 - Defaults reproduce main's rendered scripts byte for byte (`tests/golden/`). There are two intended exceptions:
@@ -245,4 +246,27 @@ Copilot re-reviewed `e1afe8d`, in a 04:20Z conversation comment and inline comme
   A path with spaces breaks these; the config's author is the job's owner, so this is a robustness follow-up rather than an exposure. Not changed here.
 
 **Lesson.** Every value rendered into a shell word needs both a whitelist (or quoting) and a test with `$(...)`. `dtype` was missed because its default was safe. Audit by searching the templates for `{{ `, not by remembering which fields are user-supplied.
+
+## 2026-12-04: Copilot round 5 on PR #7, and the leftover values from main
+Round 5 (04:37Z conversation comment) re-reviewed `6dae7cc` and reported four findings; all were valid. This round was again done in the separate clone `/tmp/aegis-ergo-scratch/round4` and pushed from there, because jobs 9159328 and 9159338 still use `~/wt/aegis-ergo`. Each fix is one commit with a regression test that fails on the previous code; the suite went from 218 to 245.
+
+1. **P1, the `apptainer_image` basename was unquoted** (`30fe476`). It appeared in the instance script and on the PBS bench line, so `vllm$(...).sif` would run. The launcher now passes the quoted path; the template keeps the old expression for callers that don't. The PBS template uses a new `shquote` filter. `Path.name` also fixes sandbox dirs given with a trailing slash. Tests: `test_instance_template.py::test_apptainer_image_name_is_not_shell_syntax` and `::test_bench_apptainer_image_is_quoted_in_the_pbs_script`. The stub harness gained an `apptainer` stub.
+2. **P1, newlines in `--files-from` names** (`e482cf7`). An entry named `"evil\n.."` split into `..`, and tar would broadcast the checkpoint's parent. Lists are now NUL-terminated bytes and bcast passes `--null`.
+   - Finding: GNU tar 1.34 detects NUL lists on its own, warning "file name read contains nul character". So the bcast regression test asserts that warning is absent.
+   - Tests: `test_staging.py::test_file_lists_are_nul_separated` and `test_bcast.py::test_newline_in_a_listed_name_cannot_add_entries`.
+3. **P2, instances that timed out kept running** when another instance was healthy, and the heartbeat could register them later (`faacfff`). They are now terminated, and the heartbeat restarts with only the healthy endpoints on the same port. The registry's HTTP API is read-only, so I restarted the heartbeat rather than adding a network-exposed delete endpoint. Test: `test_fail_fast.py::test_instances_that_did_not_come_up_are_stopped_and_deregistered`.
+4. **P2, an unstaged source on tmpfs skipped the RAM check** (`b46054c`). Such a source now records its mount with 0 bytes, which brings in the RAM-headroom check; disk-backed sources are unaffected. Tests: `test_staging.py::test_unstaged_source_in_ram_still_gets_the_headroom_check` and `::test_unstaged_source_on_disk_skips_the_headroom_check`.
+
+The coordinator also asked for the values from main listed in the round-4 audit (`db25408`, `130da96`; tests in `test_script_values.py`):
+- **PBS directives** (`account`, `queue`, `walltime`, `filesystems`) are validated, because qsub parses those lines and a newline would inject shell code.
+- **PBS script paths** and the bench model are `shquote`d.
+- **The conda archive path** is quoted.
+- **`hf_home`** is escaped for its double quotes.
+- **`port_start`, `registry_port` and `bench_num_prompts`** must be integers.
+
+Golden renders are unchanged apart from one comment that no longer interpolates the run dir.
+
+**Audit state.** Every value in `src/aegis/templates/` is now quoted (in Python or with `shquote`), validated, escaped for its quoting context, or an integer or system-provided host name. The embedded config sits in a quoted heredoc, and PyYAML indents continuation lines, so a value cannot end it early.
+
+**Still to do before merge.** Fast-forward `~/wt/aegis-ergo` once jobs 9159328 and 9159338 are done. Then re-run one staging job at HEAD: the bcast changes (posix_spawn, `--null`) are tested only as one-rank jobs on a login node.
 
