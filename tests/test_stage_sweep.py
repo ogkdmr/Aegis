@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -203,3 +204,34 @@ def test_dereferenced_copies_evict_what_tar_reads_through_linked_dirs(sweep, tmp
     assert [p.name for p in files] == ["w.safetensors"]    # found once, despite the cycle
     plain = StagePlan(copies=[Copy(src, "/tmp/Ckpt", 1, entries=["shards"])])
     assert sweep.source_files(plain) == []                 # tar sends the link, not what it points to
+
+
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="needs zsh")
+@pytest.mark.parametrize("relative", ["CONFIG", "AEGIS_PY"])
+def test_pbs_script_resolves_relative_overrides_where_the_job_was_submitted(tmp_path, relative):
+    # Copilot review on PR #8 (P2): the script cd's into its output dir first,
+    # so CONFIG=configs/ergo_2node.yaml was looked up under
+    # local_runs/stage_sweep/<jobid>/configs, and a relative AEGIS_PY failed.
+    submit = tmp_path / "submit"
+    (submit / "configs").mkdir(parents=True)
+    (submit / "configs" / "x.yaml").write_text("models: []\n")
+    (submit / "bin").mkdir()
+    fake = submit / "bin" / "py"  # records its working dir and arguments
+    fake.write_text('#!/bin/sh\n{ pwd; printf "%s\\n" "$@"; echo ---; } >> "$FAKE_PY_LOG"\n')
+    fake.chmod(0o755)
+    nodefile = tmp_path / "nodefile"
+    nodefile.write_text("x1000c0s0b0n0\n")
+    started = tmp_path / "home"  # PBS starts a job in the user's home, not where it was submitted
+    started.mkdir()
+    log = tmp_path / "py.log"
+    env = {**os.environ, "PBS_O_WORKDIR": str(submit), "PBS_JOBID": "123.aurora-pbs", "PBS_NODEFILE": str(nodefile),
+           "LAUNCH": "0", "STREAMS": "2", "FAKE_PY_LOG": str(log),
+           "CONFIG": "configs/x.yaml" if relative == "CONFIG" else str(submit / "configs" / "x.yaml"),
+           "AEGIS_PY": "bin/py" if relative == "AEGIS_PY" else str(fake)}
+    run = subprocess.run(["zsh", str(TOOL.parent / "pbs_stage_sweep.sh")], env=env, cwd=started,
+                         capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stdout + run.stderr
+    calls = [c.strip("\n").split("\n") for c in log.read_text().split("---\n") if c.strip()]
+    sweep_call = next(c for c in calls if any(a.endswith("stage_sweep.py") for a in c))
+    config = sweep_call[sweep_call.index("--config") + 1]
+    assert config == str(submit / "configs" / "x.yaml")

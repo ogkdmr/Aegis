@@ -13,14 +13,19 @@
 # after the sweep, lists /v1/models on every endpoint and shuts the endpoints down.
 # Results: local_runs/stage_sweep/<jobid>/ (sweep.jsonl, sweep.log, launch.log).
 REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
+# Relative CONFIG and AEGIS_PY paths are relative to where the job was submitted,
+# so make them absolute before the cd below (a bare command name, e.g. python3, stays).
+SUBMITTED=${PBS_O_WORKDIR:-$PWD}
+CONFIG=${CONFIG:-$REPO/configs/ergo.yaml}
+[[ $CONFIG == /* ]] || CONFIG=$SUBMITTED/$CONFIG
+PY=${AEGIS_PY:-python3}
+if [[ $PY == */* && $PY != /* ]]; then PY=$SUBMITTED/$PY; fi
 OUT=$REPO/local_runs/stage_sweep/${PBS_JOBID%%.*}
 mkdir -p $OUT && cd $OUT
 # A non-login zsh has no Aurora modules: mpiexec and mpicc come with the frameworks module.
 . /etc/zsh.zshrc.local 2>/dev/null || . /etc/profile
 module load ${FRAMEWORKS_MODULE:-frameworks}
 export PYTHONPATH=$REPO/src${PYTHONPATH:+:$PYTHONPATH}
-PY=${AEGIS_PY:-python3}
-CONFIG=${CONFIG:-$REPO/configs/ergo.yaml}
 echo "### sweep $(date +%T): $CONFIG, stage_streams ${STREAMS:-4,8,2}, $(sort -u $PBS_NODEFILE | wc -l) node(s)"
 $PY -c 'import aegis; print("aegis from", aegis.__file__)'
 $PY $REPO/tools/stage_sweep.py --config $CONFIG --streams ${STREAMS:-4,8,2} --out $OUT/sweep.jsonl \
