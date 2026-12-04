@@ -22,8 +22,8 @@ models:
     tensor_parallel_size: 4
     pipeline_parallel_size: 3
     env:
-      # The Ergo vLLM plugin. The chat-features branch adds the ergo tokenizer,
-      # chat renderer and the reasoning/tool-call parsers used below.
+      # The Ergo vLLM plugin, with the ergo tokenizer, chat renderer and the
+      # reasoning/tool-call parsers used below.
       PYTHONPATH: /home/ogokdemir/ergo/plugin
       VLLM_WORKER_MULTIPROC_METHOD: spawn
       TORCH_COMPILE_DISABLE: "1"

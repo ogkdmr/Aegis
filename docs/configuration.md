@@ -132,7 +132,7 @@ While instances start, an instance whose `mpiexec` exits is failed at once rathe
 
 ## Example: Amazon Ergo
 
-`configs/ergo.yaml` in the repository serves Ergo (1.1T MoE, MXFP4, 626 GB) as one TP=4 x PP=3 instance per node from `frameworks/2026.1.0`, with the checkpoint staged over `/tmp` and `/dev/shm`, the Ergo vLLM plugin on `PYTHONPATH`, and XPU decode graphs:
+`configs/ergo.yaml` in the repository serves Ergo (1.1T MoE, MXFP4, 626 GB) as one TP=4 x PP=3 instance per node from `frameworks/2026.1.0`, with the checkpoint staged over `/tmp` and `/dev/shm` and the Ergo vLLM plugin on `PYTHONPATH`. It serves eagerly. XPU decode graphs are 1.3-1.5x faster at low load, but the engine hung with them under concurrent long-context agent traffic (Ergo-Aurora-Deploy#4). The graph settings are in the file, commented out:
 
 ```yaml
 frameworks_module: frameworks/2026.1.0
@@ -144,15 +144,15 @@ models:
     pipeline_parallel_size: 3
     env:
       PYTHONPATH: /home/ogokdemir/ergo/plugin
-      VLLM_XPU_ENABLE_XPU_GRAPH: "1"
-    enforce_eager: false
+      # VLLM_XPU_ENABLE_XPU_GRAPH: "1"   # decode graphs: see above
+    enforce_eager: true                 # false, with the graph settings, to try decode graphs
     dtype: null
     trust_remote_code: false
     numa: none
     prewarm: []
     startup_timeout: 1800
-    extra_vllm_args: [--enable-auto-tool-choice, --tool-call-parser, ergo, --reasoning-parser, ergo,
-                      --compilation-config, '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}']
+    extra_vllm_args: [--enable-auto-tool-choice, --tool-call-parser, ergo, --reasoning-parser, ergo]
+    # For graphs, also pass: --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
 ```
 
 ## Precedence
