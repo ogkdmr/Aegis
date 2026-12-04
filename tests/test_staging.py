@@ -1,6 +1,7 @@
 """Weight staging: checkpoint detection, layout over stage dirs, capacity checks (ExaForge #18)."""
 import os
 import re
+import shlex
 from collections import namedtuple
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -316,7 +317,7 @@ def test_unstaged_hf_cache_is_served_by_name_from_its_cache(tmp_path, monkeypatc
     tree = make_hf_cache(tmp_path / "flare")
     cfg = AegisConfig(models=[ModelConfig(model="openai/gpt-oss-20b", model_source=str(tree), stage_weights=False)])
     (inst,) = run_launch(cfg, fake_nodes(1), tmp_path, monkeypatch)["launched"]
-    assert f'export HF_HUB_CACHE="{tree.parent}"' in inst["script"]
+    assert f"export HF_HUB_CACHE={shlex.quote(str(tree.parent))}\n" in inst["script"]
     assert "vllm serve openai/gpt-oss-20b \\" in inst["script"]
     assert "--served-model-name" not in inst["script"]
 

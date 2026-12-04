@@ -169,3 +169,28 @@ def test_extra_args_numbers_and_spaced_options(tmp_path, monkeypatch):
     tail = argv[argv.index("--max-model-len"):]
     assert tail == ["--max-model-len", "4096", "--seed", "0", "--gpu-memory-utilization", "0.9",
                     "--max-num-seqs", "64", "--compilation-config", GRAPHS]
+
+
+@needs_bash
+def test_paths_with_spaces_reach_vllm_as_one_argument(tmp_path, monkeypatch):
+    # Copilot review on PR #7: the served checkpoint path was interpolated
+    # unquoted, so "/models/Ergo v2" reached vLLM as two arguments.
+    ckpt = tmp_path / "lus models" / "Ergo v2"
+    ckpt.mkdir(parents=True)
+    (ckpt / "config.json").write_text("{}")
+    m = ModelConfig(model="ergo chat", model_source=str(ckpt), stage_weights=False)
+    (inst,) = _launch(m, tmp_path / "launch", monkeypatch)
+    run = run_with_stubs(inst["script"], tmp_path)
+    assert run["argv"][:2] == ["serve", str(ckpt)]
+    assert run["argv"][run["argv"].index("--served-model-name") + 1] == "ergo chat"
+
+
+@needs_bash
+def test_hub_cache_path_is_exported_verbatim(tmp_path, monkeypatch):
+    # Double quotes kept spaces but expanded "$x"; the value must arrive verbatim.
+    tree = tmp_path / "shared $x hub" / "models--org--m"
+    (tree / "snapshots").mkdir(parents=True)
+    m = ModelConfig(model="org/m", model_source=str(tree), stage_weights=False)
+    (inst,) = _launch(m, tmp_path / "launch", monkeypatch)
+    run = run_with_stubs(inst["script"], tmp_path)
+    assert run["env"]["HF_HUB_CACHE"] == str(tree.parent)

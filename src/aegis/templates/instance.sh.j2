@@ -1,5 +1,6 @@
 {#- Per-model settings. Unset values reproduce the original launch line.
-    The launcher passes extra_vllm_args and env values already shell-quoted. -#}
+    The launcher passes model, serve_path, hub_cache, extra_vllm_args and env
+    values already shell-quoted. -#}
 {%- set dtype = dtype | default("bfloat16") -%}
 {%- set enforce_eager = enforce_eager | default(true) -%}
 {%- set trust_remote_code = trust_remote_code | default(true) -%}
@@ -97,7 +98,7 @@ if [ -z "${HF_TOKEN:-}" ]; then
 fi
 export HF_HOME="{{ hf_home }}"
 {%- if hub_cache %}
-export HF_HUB_CACHE="{{ hub_cache }}"
+export HF_HUB_CACHE={{ hub_cache }}
 {%- endif %}
 {%- for name, value in env.items() %}
 export {{ name }}={{ value }}

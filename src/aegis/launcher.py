@@ -410,9 +410,14 @@ def _vllm_args(items: list) -> list[str]:
 
 
 def _model_template_vars(config: AegisConfig, m: ModelConfig) -> dict:
-    """Template variables a model's instance and preflight scripts share."""
+    """Template variables a model's instance and preflight scripts share.
+
+    Values that land in shell words (model name, served path, hub cache,
+    extra args, env values) are shell-quoted here.
+    """
+    path, cache = served_path(m, config.stage_dirs), hub_cache(m)
     return dict(
-        model=m.model,
+        model=shlex.quote(m.model),
         tensor_parallel_size=m.tensor_parallel_size,
         pipeline_parallel_size=m.pipeline_parallel_size,
         hf_home=config.hf_home,
@@ -427,8 +432,8 @@ def _model_template_vars(config: AegisConfig, m: ModelConfig) -> dict:
         frameworks_module=config.frameworks_module,
         apptainer_image=config.apptainer_image,
         hf_hub_offline=bool(m.model_source),
-        serve_path=served_path(m, config.stage_dirs),
-        hub_cache=hub_cache(m),
+        serve_path=shlex.quote(path) if path else None,
+        hub_cache=shlex.quote(cache) if cache else None,
         modelinfo_cache_script=str(_project_root() / "tools" / "vllm_build_all_modelinfo_caches.py"),
     )
 
