@@ -127,7 +127,7 @@ ram_headroom_gb: 200
 
 **Concurrent streams.** One broadcast reads Lustre as a single `tar` stream, about 0.7 GiB/s on Aurora, so the two halves of Ergo's 626 GB took about 830 s one after the other. With `stage_streams` above 1, Aegis runs that many broadcasts at once, each its own `mpiexec` of `bcast`:
 
-- A copy that lists its entries (a plain checkpoint's files) is split into up to `stage_streams` parts of about equal size, largest entries first, and no part is empty. A plain checkpoint for a single stage dir is then listed too, so it splits the same way. A Hugging Face cache tree or a single file stays one broadcast.
+- A copy that lists its entries is split into up to `stage_streams` parts of about equal size, largest entries first, and no part is empty. Plain checkpoints are listed (with `stage_streams` above 1, also one for a single stage dir), and so is a `model_source` that is a symlink to a directory. A copy of a whole tree, such as a Hugging Face cache tree, or of a single file, stays one broadcast.
 - The parts are started in turns: the first part of every copy, then the second, and so on. With two stage dirs the streams fill both at once. A new broadcast starts as soon as one finishes.
 - Each broadcast is reported as it finishes, with its time and rate, and then the total time and aggregate GB/s. The shard symlinks are broadcast after every copy is done.
 - If a broadcast fails, Aegis names it, terminates the ones still running, starts no more, and exits 1.
