@@ -1,6 +1,7 @@
 """Core orchestration: stage weights, launch vLLM instances."""
 
 import errno
+import json
 import os
 import re
 import shlex
@@ -214,10 +215,54 @@ _STREAM_POLL = 0.5  # seconds between checks on running broadcasts
 _STOP_GRACE = 30    # seconds a terminated broadcast gets to exit before it is killed
 
 
-def _dir_mode(path: Path) -> str:
-    """The permissions a whole-tree copy gives *path* staged, for bcast --mode
-    (tar, extracting as a user, drops setuid, setgid and sticky)."""
-    return f"{stat.S_IMODE(os.stat(path).st_mode) & 0o777:o}"
+# Run on every node (mpiexec -ppn 1) once all of a plan's copies and links are
+# staged, with the listed copies' dirs as JSON: each gets the mode a
+# whole-tree copy would give it, the source dir's permission bits (tar, as a
+# user, drops setuid, setgid and sticky) less this node's umask, as tar
+# applies it. A dir that is a symlink is refused, and the mode is set through
+# the open dir, so replacing the path cannot redirect it; the dir's parents
+# (the stage dir and above) are trusted. The first node (rank 0) leaves a
+# resident dir, the source itself, as it is, as bcast --no-root-write does.
+_FINALIZE = r"""
+import json, os, sys
+mask = os.umask(0)
+os.umask(mask)
+first = os.environ.get("PALS_RANKID", os.environ.get("PMI_RANK", "0")) == "0"
+failed = []
+for d in json.loads(sys.argv[1]):
+    if d["resident"] and first:
+        continue
+    try:
+        fd = os.open(d["path"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        failed.append(d["path"] + (": a symlink" if os.path.islink(d["path"]) else ": " + exc.strerror))
+        continue
+    try:
+        os.fchmod(fd, d["mode"] & ~mask)
+    finally:
+        os.close(fd)
+if failed:
+    sys.exit(os.uname().nodename + ": cannot set the mode of " + "; ".join(failed))
+"""
+
+
+def _finalize_dirs(plan: StagePlan) -> None:
+    """Give the listed copies' dirs their final mode on every node, or exit.
+
+    bcast --private keeps them 0700 while they are filled: concurrent parts,
+    a dir's plain and dereferenced copies and the links all write into the
+    same dir, and a read-only source mode set earlier would stop them.
+    """
+    dirs = {copy.target: {"path": copy.target, "mode": stat.S_IMODE(os.stat(copy.source).st_mode) & 0o777,
+                          "resident": copy.no_root_write}
+            for copy in plan.copies if copy.entries is not None}
+    if not dirs:
+        return
+    cmd = ["mpiexec", "-ppn", "1", sys.executable, "-I", "-c", _FINALIZE, json.dumps(list(dirs.values()))]
+    _vlog(f"  [weight-stage] {shlex.join(cmd)}")
+    if subprocess.run(cmd, env=os.environ.copy()).returncode != 0:
+        print("Weight staging failed: could not give the staged dirs their final mode.", file=sys.stderr)
+        sys.exit(1)
 
 
 def _gbps(nbytes: int, seconds: float) -> str:
@@ -344,9 +389,9 @@ def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float |
             listing = work / f"{i}_{copy.source.name}.list"
             # NUL-terminated (read with tar --null): a name may contain newlines.
             listing.write_bytes(b"".join(os.fsencode(e) + b"\0" for e in copy.entries))
-            # The archive holds the entries, not the dir: give it the source's mode.
-            args += ["--mode", _dir_mode(copy.source),
-                     "--files-from", str(listing), str(copy.source), copy.target]
+            # The archive holds the entries, not the dir: it stays private while
+            # it is filled, and gets its mode at the end (_finalize_dirs).
+            args += ["--private", "--files-from", str(listing), str(copy.source), copy.target]
         jobs.append((copy, label, args))
 
     t_total = time.monotonic()
@@ -358,18 +403,21 @@ def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float |
     else:
         _bcast_streams(bcast_bin, jobs, streams)
 
-    sources = {copy.target: copy.source for copy in plan.copies}
     for served_dir, links in plan.links.items():
         # Build the symlinks once on the shared filesystem; bcast copies them as links.
         tree = work / "links" / Path(served_dir).name
         shutil.rmtree(tree, ignore_errors=True)
-        tree.mkdir(parents=True)
-        # tar gives the served dir the tree's mode: keep the source's.
-        tree.chmod(int(_dir_mode(sources[served_dir]), 8))
+        # tar gives the served dir the tree's mode: private, as it is until the end.
+        tree.mkdir(parents=True, mode=0o700)
         for name, shard in links.items():
             (tree / name).symlink_to(shard)
         print(f"Linking {len(links)} shard(s) into {served_dir}", file=sys.stderr)
-        _bcast(bcast_bin, [str(tree), str(Path(served_dir).parent)], f"shard links in {served_dir}")
+        # A first node that holds the served dir as the source itself has every
+        # shard there: links would replace them, and reset the dir's mode.
+        resident = any(c.no_root_write for c in plan.copies if c.target == served_dir)
+        args = ["--no-root-write"] if resident else []
+        _bcast(bcast_bin, [*args, str(tree), str(Path(served_dir).parent)], f"shard links in {served_dir}")
+    _finalize_dirs(plan)  # every writer is done
 
     total_elapsed = time.monotonic() - t_total
     print("All weight staging complete.", file=sys.stderr)

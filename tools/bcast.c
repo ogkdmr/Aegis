@@ -115,9 +115,7 @@ int main(int argc, char **argv) {
     unsigned long long total_bytes = 0;
     int no_root_write = 0;
     int dereference = 0;
-    int dest_mode = -1;  /* --mode, or -1 (none) or -2 (invalid) */
-    mode_t mask = umask(0);  /* read before MPI_Init can start threads */
-    umask(mask);
+    int private_dest = 0;
 
     clock_gettime(CLOCK_MONOTONIC, &start);
 
@@ -132,11 +130,8 @@ int main(int argc, char **argv) {
             dereference = 1;
         } else if (strcmp(argv[i], "--files-from") == 0 && i + 1 < argc) {
             files_from = strdup(argv[++i]);
-        } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
-            char *end;
-            const char *arg = argv[++i];
-            long mode = strtol(arg, &end, 8);
-            dest_mode = (*arg && !*end && mode >= 0 && mode <= 0777) ? (int)mode : -2;
+        } else if (strcmp(argv[i], "--private") == 0) {
+            private_dest = 1;
         } else {
             if (npos < 2) positional[npos] = i;
             npos++;
@@ -151,15 +146,15 @@ int main(int argc, char **argv) {
     MPI_Init(NULL, NULL);
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
-    if (npos < 1 || dest_mode == -2) {
+    if (npos < 1) {
         if (rank == 0) {
-            fprintf(stderr, "Usage: bcast [--no-root-write] [--dereference] [--mode OCTAL] [--files-from LIST] <src> [dest]\n"
+            fprintf(stderr, "Usage: bcast [--no-root-write] [--dereference] [--private] [--files-from LIST] <src> [dest]\n"
                             "  Copies <src> into <dest> on every rank. With --files-from, copies\n"
                             "  only the entries named in LIST (NUL-terminated paths relative to\n"
                             "  <src>) into <dest>. --dereference copies what symlinks point to.\n"
-                            "  --mode gives <dest> those permissions less the umask, created or\n"
-                            "  existing, as tar gives a directory it extracts; <dest> must not\n"
-                            "  be a symlink.\n");
+                            "  --private keeps <dest>, which must not be a symlink, a directory\n"
+                            "  only its owner can use (0700), created or existing, while it is\n"
+                            "  filled; the caller gives it its final mode afterwards.\n");
         }
         MPI_Finalize();
         return 1;
@@ -217,18 +212,21 @@ int main(int argc, char **argv) {
     pid_t dest_pid = 0;
 
     if (!skip_write) {
-        CHECK_ERROR(make_dirs(destdir, dest_mode < 0 ? 0777 : (mode_t)dest_mode) != 0, destdir);
+        CHECK_ERROR(make_dirs(destdir, private_dest ? 0700 : 0777) != 0, destdir);
         char *untar_into[] = {"tar", "-xf", "-", "-C", (char *)destdir, NULL};
         char *untar_here[] = {"tar", "-xf", "-", NULL};
         int dir_fd = -1;
-        if (dest_mode >= 0) {
+        if (private_dest) {
             /* A listed copy's archive holds the entries, not <dest> itself, so
-             * <dest> is the staged dir: refuse a symlink there, set its mode
-             * through the open dir (an existing dir too, as tar overwrites it),
+             * <dest> is the staged dir. Refuse a symlink there; keep the dir
+             * private and writable while it is filled (an existing one too,
+             * e.g. read-only from an earlier staging), through the open dir;
              * and start tar in that very dir, so that replacing the path later
-             * cannot redirect either. Its parents are trusted, as before. */
+             * cannot redirect either. Its parents are trusted, as before. The
+             * final mode waits until every writer into the dir is done (Aegis
+             * sets it after all of a plan's parts and links). */
             dir_fd = open_dir_nofollow(destdir);
-            CHECK_ERROR(fchmod(dir_fd, (mode_t)dest_mode & ~mask) != 0, destdir);
+            CHECK_ERROR(fchmod(dir_fd, 0700) != 0, destdir);
         }
         dest = spawn(dir_fd >= 0 ? untar_here : untar_into, 1, &dest_pid, dir_fd);
         CHECK_ERROR(!dest, "spawning tar (write)");
