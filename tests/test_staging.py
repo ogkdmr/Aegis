@@ -257,7 +257,7 @@ def test_mount_lookup_uses_the_longest_prefix(tmp_path):
 BCAST = ["mpiexec", "-ppn", "1", "--cpu-bind", "numa", "/x/bcast"]
 
 
-FINALIZE = ["mpiexec", "-ppn", "1", sys.executable, "-I", "-c", launcher._FINALIZE]
+FINALIZE = ["mpiexec", "-ppn", "1", sys.executable, "-I", "-c"]  # then the program, then the dirs as JSON
 
 
 def _stage(cfg: AegisConfig, plan, tmp_path, finalize: list | None = None) -> list[list[str]]:
@@ -269,7 +269,8 @@ def _stage(cfg: AegisConfig, plan, tmp_path, finalize: list | None = None) -> li
     with patch.object(launcher, "_ensure_bcast", return_value=Path("/x/bcast")), \
          patch.object(launcher.subprocess, "run", side_effect=run):
         launcher.stage_weights(cfg, plan)
-    if calls and calls[-1][:7] == FINALIZE:
+    if calls and calls[-1][:6] == FINALIZE:
+        assert calls[-1][6] == launcher._FINALIZE
         if finalize is not None:
             finalize.extend(json.loads(calls[-1][7]))
         calls = calls[:-1]
@@ -711,9 +712,10 @@ def _stage_in_streams(cfg, plan, tmp_path, durations=(), codes=(), interrupt_at=
     procs, links, peak = [], [], [0]
 
     def popen(cmd, env, stdin, stdout=None, stderr=None):
-        assert cmd[:6] == BCAST and stdin == subprocess.DEVNULL and stderr == subprocess.STDOUT
-        if len(procs) < len(outputs):
+        assert cmd[:6] == BCAST and stdin == subprocess.DEVNULL
+        if stdout is not None and len(procs) < len(outputs):
             stdout.write(outputs[len(procs)])
+        logged = stdout is not None and stderr == subprocess.STDOUT
         assert env["MPIR_CVAR_CH4_OFI_MAX_NICS"] == "4"
         peak[0] = max(peak[0], 1 + sum(p.returncode is None for p in procs))
         i = len(procs)
@@ -721,6 +723,7 @@ def _stage_in_streams(cfg, plan, tmp_path, durations=(), codes=(), interrupt_at=
             raise BlockingIOError(11, "Resource temporarily unavailable")
         procs.append(_Bcast(clock, cmd[6:], durations[i] if i < len(durations) else 10,
                             codes[i] if i < len(codes) else 0))
+        procs[-1].logged = logged  # its stdout and stderr both go to a log
         return procs[-1]
 
     def run(cmd, env):  # sequential: the shard links, then the finalize pass
@@ -829,7 +832,7 @@ def test_links_are_staged_after_every_copy(tmp_path, node):
     (when, args, codes), (_, finalize, codes_then) = links
     assert codes == [0] * 8 and when >= max(p.end for p in procs)
     assert args == [str(tmp_path / "run" / "stage" / "links" / "Ergo"), node["tmp"]]
-    assert finalize[:7] == FINALIZE and codes_then == [0] * 8  # and the modes after the links
+    assert finalize[:7] == [*FINALIZE, launcher._FINALIZE] and codes_then == [0] * 8  # the modes, after the links
 
 
 def test_whole_tree_copy_is_one_stream_beside_the_split_ones(tmp_path, node):
@@ -909,8 +912,8 @@ def test_parts_of_a_resident_copy_skip_the_root_write(tmp_path, node):
     assert sum(p.args[0] == "--no-root-write" for p in procs) == 2
     # ... and the finalize pass leaves the first node's copy, the source itself, as it is.
     final = links[-1][1]
-    assert final[:7] == FINALIZE and {d["path"]: d["resident"] for d in json.loads(final[7])} == {
-        f"{node['tmp']}/Ergo": False, str(source): True}
+    assert final[:7] == [*FINALIZE, launcher._FINALIZE]
+    assert {d["path"]: d["resident"] for d in json.loads(final[7])} == {f"{node['tmp']}/Ergo": False, str(source): True}
 
 
 def test_broadcast_that_ignores_sigterm_is_killed_after_the_grace_period():
@@ -1043,7 +1046,7 @@ def test_a_failed_stream_shows_its_output_and_names_nic_exhaustion(tmp_path, nod
     ok = "bcast: Transferred 18.10 GiB in 30.00 seconds (0.60 GiB/s)\n"
     procs, _, _, code = _stage_in_streams(cfg, plan, tmp_path, durations=[30, 0.5], codes=[0, 127],
                                           outputs=[ok, output])
-    assert code == 1
+    assert code == 1 and all(p.logged for p in procs)
     err = capsys.readouterr().err
     failed = err.index("Weight staging failed for")
     assert f"    {output.strip()}" in err[failed:]  # the failed stream's output, under its line
