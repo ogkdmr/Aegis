@@ -96,3 +96,17 @@ def test_dereference_copies_the_link_target(bcast, tmp_path):
     assert run.returncode == 0, run.stdout + run.stderr
     staged = target / "linked.safetensors"
     assert not staged.is_symlink() and staged.read_bytes() == b"outside data"
+
+
+def test_tar_exit_status_1_fails_the_broadcast(bcast, tmp_path):
+    # Copilot review on PR #7: GNU tar exits 1 when a file changes while it
+    # is read (and pads it with zeros); bcast accepted that as success.
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "tar").write_text('#!/bin/bash\ncase " $* " in *" -cf "*) exit 1 ;; *) cat > /dev/null ;; esac\n')
+    (stubs / "tar").chmod(0o755)
+    ckpt = _checkpoint(tmp_path)
+    quoted = " ".join("'" + a + "'" for a in (str(bcast), str(ckpt), str(tmp_path / "out")))
+    run = _login_shell(f"PATH='{stubs}':$PATH {quoted}")
+    assert run.returncode != 0
+    assert "tar error" in run.stderr

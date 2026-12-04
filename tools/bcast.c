@@ -25,10 +25,12 @@ extern char **environ;
 
 static double get_elapsed(struct timespec t1, struct timespec t2);
 
-/* tar exits 1 for warnings (e.g. a file changed while read), 2 for errors. */
+/* Any non-zero tar exit fails the copy. Exit 1 is not harmless: on create
+ * it means a file changed while it was read, and tar pads the shortfall
+ * with zeros, so the staged copy would be silently corrupt. */
 static int tar_failed(int status)
 {
-    return status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) >= 2;
+    return status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
 }
 
 /* Start argv (looked up on PATH, no shell, so paths need no quoting) with its
