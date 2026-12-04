@@ -28,8 +28,12 @@ models:
       VLLM_WORKER_MULTIPROC_METHOD: spawn
       TORCH_COMPILE_DISABLE: "1"
       CCL_PROCESS_LAUNCHER: "None"
-      VLLM_XPU_ENABLE_XPU_GRAPH: "1"   # XPU decode graphs (with enforce_eager: false)
-    enforce_eager: false
+      # XPU decode graphs are 1.3-1.5x faster at low load but froze the engine under
+      # real Claude Code traffic (Ergo-Aurora-Deploy#4), so serve agents eagerly. To try
+      # graphs: set enforce_eager: false, uncomment the next line and the
+      # --compilation-config pair at the end of extra_vllm_args.
+      # VLLM_XPU_ENABLE_XPU_GRAPH: "1"
+    enforce_eager: true
     dtype: null                      # use the checkpoint's dtype (bfloat16), as the recipe does
     trust_remote_code: false         # the plugin registers Ergo; there is no remote code
     numa: none                       # 12 tiles span both sockets: no socket-0 pinning
@@ -50,5 +54,5 @@ models:
       - --reasoning-parser
       - ergo
       # Capture decode graphs for every batch size up to --max-num-seqs.
-      - --compilation-config
-      - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32,48,64]}'
+      # - --compilation-config
+      # - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32,48,64]}'
