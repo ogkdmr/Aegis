@@ -245,6 +245,12 @@ def validate_config(config: AegisConfig) -> None:
         for key, value in m.env.items():
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
                 raise ValueError(f"{name}: env name {key!r} is not a valid shell variable name")
+            if key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+                raise ValueError(
+                    f"{name}: env values are written into the job and instance scripts; pass the "
+                    "token as $HF_TOKEN (or hf_token) instead, which is forwarded with qsub -v "
+                    "and never written into generated files"
+                )
             if not isinstance(value, str):
                 raise ValueError(f"{name}: env value for {key} must be a string, got {value!r}")
         if m.startup_timeout is not None and (

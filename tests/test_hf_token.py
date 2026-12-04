@@ -2,6 +2,8 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from aegis.cli import main
 from aegis.config import AegisConfig, ModelConfig, config_to_yaml
 from aegis.scheduler import generate_pbs_script, submit_job
@@ -78,3 +80,14 @@ def test_remote_submit_sends_the_token_on_stdin_only(capsys):
     assert "qsub -v HF_TOKEN ~/." in qsub_cmd[-1]  # passed by name
     assert qsub_kwargs["input"] == TOKEN + "\n"     # value on the SSH session's stdin
     assert TOKEN not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"])
+def test_token_in_a_model_env_is_rejected(tmp_path, name):
+    # Copilot review on PR #7: env values are written verbatim into the PBS
+    # script's embedded config and into every instance script.
+    from aegis.config import load_config
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(f"account: A\nmodels:\n  - model: m\n    env: {{{name}: {TOKEN}}}\n")
+    with pytest.raises(ValueError, match="never written into generated files"):
+        load_config(cfg)
