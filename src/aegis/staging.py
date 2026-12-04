@@ -135,19 +135,27 @@ def _within(root: Path, path: str) -> bool:
     return os.path.commonpath([real_root, os.path.realpath(path)]) == real_root
 
 
-def _links_outside(entry: Path, root: Path) -> bool:
-    """True if entry is, or contains, a symlink that resolves outside root.
+def _keeps_source(path: str, root: Path) -> bool:
+    """True if the symlink at path, copied as a link, would not stand alone:
+    it resolves outside root, or it is absolute (naming the source tree)."""
+    return os.path.isabs(os.readlink(path)) or not _within(root, path)
 
-    tar copies a symlink as a link, which would dangle (or quietly point back
-    at the shared filesystem) in the staged copy.
+
+def _links_outside(entry: Path, root: Path) -> bool:
+    """True if entry is, or contains, a symlink that must be copied through.
+
+    tar copies a symlink as a link. One that resolves outside root dangles in
+    the staged copy (or quietly points back at the shared filesystem), and an
+    absolute one keeps reading the source even when its target is inside it.
+    Relative links within root stay links.
     """
     if entry.is_symlink():
-        return not _within(root, str(entry))
+        return _keeps_source(str(entry), root)
     if entry.is_dir():
         for dirpath, dirnames, filenames in os.walk(entry):
             for name in dirnames + filenames:
                 path = os.path.join(dirpath, name)
-                if os.path.islink(path) and not _within(root, path):
+                if os.path.islink(path) and _keeps_source(path, root):
                     return True
     return False
 
@@ -228,13 +236,17 @@ def _same_path(a: str | Path, b: str | Path) -> bool:
 def _whole_copy(source: Path, target: str) -> Copy:
     """Copy all of source into target.
 
-    A symlinked source is copied by listing its entries: tar would archive
-    the link itself, while `tar -C <link>` follows it. When the first node
-    already holds target (e.g. a download into it), that node is skipped.
+    A symlinked source is copied through the link: tar would archive the
+    link itself. A linked directory is copied by listing its entries
+    (`tar -C <link>` follows the link), a linked file with --dereference.
+    When the first node already holds target (e.g. a download into it),
+    that node is skipped.
     """
-    entries = sorted(os.listdir(source)) if source.is_symlink() and source.is_dir() else None
+    linked = source.is_symlink()
+    entries = sorted(os.listdir(source)) if linked and source.is_dir() else None
     return Copy(source, target, tree_bytes(source), entries=entries,
-                no_root_write=_same_path(source, target))
+                no_root_write=_same_path(source, target),
+                dereference=linked and not source.is_dir())
 
 
 def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -> StagePlan:

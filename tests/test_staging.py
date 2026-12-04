@@ -538,3 +538,34 @@ def test_linked_shards_are_placed_like_other_shards(tmp_path, node):
     placed = {e: c for c in plan.copies for e in c.entries}
     assert placed["model-00002-of-00002.safetensors"].dereference
     assert sum(c.nbytes for c in plan.copies) == 8_000_000 + 2  # both shards plus config.json
+
+
+def test_absolute_links_inside_the_checkpoint_are_dereferenced(tmp_path, node):
+    # Copilot review on PR #7: an absolute link to another file inside the
+    # source was kept as a link, so the staged model still read the source FS.
+    ckpt = _linked_checkpoint(tmp_path)
+    (ckpt / "blob").mkdir()
+    with open(ckpt / "blob" / "shard3", "wb") as f:
+        f.truncate(2_000_000)
+    (ckpt / "model-00003-of-00003.safetensors").symlink_to(ckpt / "blob" / "shard3")  # absolute
+    plan = plan_staging(_ergo_config(ckpt, [node["tmp"]]), node["mounts"])
+    deref = next(c for c in plan.copies if c.dereference)
+    assert "model-00003-of-00003.safetensors" in deref.entries
+    kept = next(c for c in plan.copies if not c.dereference)
+    assert "alias.json" in kept.entries  # a relative in-tree link stays a link
+
+
+def test_symlinked_single_file_source_is_copied_through_the_link(tmp_path, node):
+    # Copilot review on PR #7: a symlink to a single file (e.g. a GGUF) was
+    # archived as the link itself and dangled on the nodes.
+    real = tmp_path / "weights" / "model-v2.gguf"
+    real.parent.mkdir()
+    with open(real, "wb") as f:
+        f.truncate(4_000_000)
+    link = tmp_path / "model.gguf"
+    link.symlink_to("weights/model-v2.gguf")
+    cfg = AegisConfig(hf_home=f"{node['tmp']}/hf_home", models=[ModelConfig(model="m", model_source=str(link))])
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert copy.dereference and copy.entries is None and copy.nbytes == 4_000_000
+    (args,) = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
+    assert args == ["--dereference", str(link), f"{node['tmp']}/hf_home/hub"]
