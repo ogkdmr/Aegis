@@ -381,3 +381,28 @@ Follow-ups: double-buffering in `bcast.c` (one stream overlapping its read and w
 - **The launch:** it staged in 275.8 s, the instance was healthy 447.6 s after the launch started, and `/v1/models` answered from `/tmp/Ergo`. Concurrent `mpiexec` broadcasts under PALS work, both in a sweep and in `aegis launch`.
 - **Not exercised:** a failing stream, and the SIGTERM paths.
 - **Result:** both Ergo configs now use `stage_streams: 8`. An Ergo cold start through Aegis drops from about 16 min (830 s of staging plus about 150 s to healthy) to about 6 min. 12 or 16 streams, and double-buffering `bcast.c`, could go further; the sweep tool measures them.
+
+## 2026-12-04: Copilot review of PR #8, seven fixes
+Copilot reviewed the whole PR at `64abc2b` and posted seven findings, all valid. Each is fixed in its own commit with a regression test that fails on `64abc2b`. I checked this by running the final tests against an export of it: the 17 that fail there are those tests, plus three whose pinned commands now carry `--mode`. The suite went from 295 to 306.
+
+1. **P1, the sweep could delete a resident source** (`40d4875`). With `model_source: /tmp/Ergo` and `stage_dirs: [/tmp]` the copy is its own target, and cleanup ran `rm -rf /tmp/Ergo` on every node. Cleanup now refuses, before staging, any path that is, holds or lies inside a copy's source (resolved).
+2. **P1, cleanup could escape through a symlinked parent** (`65afa0c`). The check was lexical.
+   - `refusals()` now resolves what each path deletes: its parent, keeping the name, since `rm` removes a link itself.
+   - The result must lie strictly inside a resolved root.
+   - The check runs on the head node before staging, and again on every node: `clean()` runs the tool with `--delete-here` under `mpiexec -ppn 1` instead of `rm -rf`. That mode imports `aegis`, so every node needs it on `PYTHONPATH`, which `pbs_stage_sweep.sh` exports and PALS forwards.
+3. **P1, listed copies widened the staged dir's permissions** (`9cc82d1`).
+   - A listed archive holds a dir's entries, not the dir, so `bcast` created the target `0777` less the umask: a `0700` checkpoint was staged `0755`.
+   - A whole-tree copy keeps the mode. Measured with GNU tar 1.34 as a user: the source's bits less the umask, without setuid, setgid or sticky, also over an existing dir.
+   - Affected: `stage_streams > 1` for one dir, and, since PR #7, every multi-dir plan and symlinked source. The final links broadcast also reset the served dir to the links tree's `0755`.
+   - Now `bcast --mode OCTAL` creates or sets the target with those bits less the umask. Listed copies pass the source's mode, and the links tree gets it too.
+   - **With `stage_streams: 1`, listed copies' commands now carry `--mode`**; whole-tree copies are unchanged. The next `aegis launch` recompiles bcast, since `bcast.c` is newer than the binary.
+4. **P2, the RAM check ignored the broadcast buffers** (`9eaab2e`). `check_capacity` now requires `MemAvailable`, minus the data in memory and `min(stage_streams, parts)` × 1 GiB, to stay above `ram_headroom_gb`, and suggests fewer streams. A single stream's one buffer is counted too.
+5. **P2, the sweep skipped the capacity check** (`9728d79`). Each run now plans and checks as `aegis launch` does, and exits with the message before staging.
+6. **P2, eviction missed files under symlinked dirs** (`f5bb5c8`). `source_files` walks with `os.walk(followlinks=copy.dereference)`, visiting each dir once.
+7. **P2, a relative `CONFIG` or `AEGIS_PY` was resolved after the `cd`** (`583b2dd`). Both are now made absolute against `PBS_O_WORKDIR` first.
+
+**Not run on a node:**
+- bcast's `--mode`, unit-tested with the real bcast as one-rank jobs;
+- the guarded per-node delete, unit-tested locally.
+
+The next sweep or launch exercises both.
