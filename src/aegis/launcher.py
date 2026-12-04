@@ -413,7 +413,7 @@ def _model_template_vars(config: AegisConfig, m: ModelConfig) -> dict:
     """Template variables a model's instance and preflight scripts share.
 
     Values that land in shell words (model name, served path, hub cache,
-    extra args, env values) are shell-quoted here.
+    dtype, extra args, env values) are shell-quoted here.
     """
     path, cache = served_path(m, config.stage_dirs), hub_cache(m)
     return dict(
@@ -423,7 +423,7 @@ def _model_template_vars(config: AegisConfig, m: ModelConfig) -> dict:
         hf_home=config.hf_home,
         extra_vllm_args=_vllm_args(m.extra_vllm_args),
         env={k: shlex.quote(v) for k, v in m.env.items()},
-        dtype=m.dtype,
+        dtype=shlex.quote(m.dtype) if m.dtype else None,
         enforce_eager=m.enforce_eager,
         trust_remote_code=m.trust_remote_code,
         numa=m.numa,

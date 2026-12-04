@@ -13,6 +13,7 @@ import yaml
 GPUS_PER_NODE = 12  # Aurora
 
 NUMA_MODES = ("socket0", "none")
+VLLM_DTYPES = ("auto", "half", "float16", "bfloat16", "float", "float32")  # vLLM's ModelDType
 PREWARM_STEPS = ("harmony",)
 
 
@@ -226,6 +227,11 @@ def validate_config(config: AegisConfig) -> None:
                 "on the first node only, and stage_weights: false would leave every other node "
                 "without the weights. Keep stage_weights, or set model_source to a shared "
                 "directory to download into and serve in place."
+            )
+        if m.dtype is not None and m.dtype not in VLLM_DTYPES:
+            raise ValueError(
+                f"{name}: dtype must be one of {', '.join(VLLM_DTYPES)}, or null to omit --dtype; "
+                f"got {m.dtype!r}"
             )
         if m.numa not in NUMA_MODES:
             raise ValueError(f"{name}: numa must be one of {', '.join(NUMA_MODES)}, got {m.numa!r}")

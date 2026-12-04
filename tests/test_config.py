@@ -276,3 +276,15 @@ def test_unstaged_download_into_the_node_local_cache_is_rejected():
 def test_unstaged_download_into_a_shared_model_source_is_fine():
     validate_config(AegisConfig(models=[ModelConfig(
         model="org/m", download_weights=True, stage_weights=False, model_source="/lus/shared/org-m")]))
+
+
+@pytest.mark.parametrize("dtype", ["$(printf injected)", "bf16", "bfloat16 --x", "BFloat16"])
+def test_dtype_must_be_one_of_vllms_choices(dtype):
+    # Copilot review on PR #7: dtype reached the shell unquoted.
+    with pytest.raises(ValueError, match="dtype must be one of"):
+        validate_config(AegisConfig(models=[ModelConfig(model="m", dtype=dtype)]))
+
+
+@pytest.mark.parametrize("dtype", ["auto", "half", "float16", "bfloat16", "float", "float32", None])
+def test_vllm_dtypes_and_null_are_accepted(dtype):
+    validate_config(AegisConfig(models=[ModelConfig(model="m", dtype=dtype)]))

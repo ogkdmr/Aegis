@@ -194,3 +194,12 @@ def test_hub_cache_path_is_exported_verbatim(tmp_path, monkeypatch):
     (inst,) = _launch(m, tmp_path / "launch", monkeypatch)
     run = run_with_stubs(inst["script"], tmp_path)
     assert run["env"]["HF_HUB_CACHE"] == str(tree.parent)
+
+
+@needs_bash
+def test_dtype_is_shell_quoted_even_unvalidated(tmp_path, monkeypatch):
+    # Rendering must not depend on validation: launch_instances() takes any config.
+    m = ModelConfig(model="m", tensor_parallel_size=4, dtype="$(printf injected)")
+    (inst,) = _launch(m, tmp_path / "launch", monkeypatch)
+    argv = run_with_stubs(inst["script"], tmp_path)["argv"]
+    assert argv[argv.index("--dtype") + 1] == "$(printf injected)"
