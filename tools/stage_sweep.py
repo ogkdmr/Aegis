@@ -5,9 +5,11 @@
 
 For each N in --streams, in that order:
 
-1. drop the source files' pages from this node's page cache (posix_fadvise
-   DONTNEED, no root needed), so that every run reads Lustre cold and a later
-   run is not sped up by what an earlier one cached;
+1. plan the staging and check that it fits, as `aegis launch` does
+   (check_capacity), then drop the source files' pages from this node's
+   page cache (posix_fadvise DONTNEED, no root needed), so that every run
+   reads Lustre cold and a later run is not sped up by what an earlier one
+   cached;
 2. stage the config's models with stage_streams=N through
    aegis.launcher.stage_weights: the same broadcasts to every node of the job
    that `aegis launch` runs;
@@ -34,7 +36,7 @@ from pathlib import Path
 
 from aegis.config import load_config
 from aegis.launcher import stage_weights
-from aegis.staging import GB, StagePlan, plan_staging
+from aegis.staging import GB, StagePlan, StagingError, check_capacity, plan_staging
 
 
 def cached_gb(meminfo: str = "/proc/meminfo") -> float:
@@ -158,9 +160,16 @@ def main() -> int | None:
     rows = []
     for i, n in enumerate(streams):
         config.stage_streams = n
-        plan = plan_staging(config)
+        try:
+            plan = plan_staging(config)
+            # What aegis launch checks first: free space per mount, and RAM with the buffers.
+            summary = check_capacity(plan, config)
+        except StagingError as exc:
+            raise SystemExit(f"Error: {exc}")
         if not plan.copies:
             raise SystemExit("nothing to stage: are the weights already in place?")
+        print(f"Staging plan (per node, stage_streams={n}):", *(f"  {line}" for line in summary),
+              sep="\n", flush=True)
         paths = staged_paths(plan, roots)
         files = source_files(plan)
         before = cached_gb()

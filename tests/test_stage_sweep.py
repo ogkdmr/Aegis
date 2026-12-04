@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from aegis.config import AegisConfig
-from aegis.staging import Copy, StagePlan
+from aegis.staging import Copy, StagePlan, StagingError
 
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "stage_sweep.py"
 
@@ -74,6 +74,7 @@ def test_a_sweep_runs_in_order_records_each_run_and_cleans_between(sweep, tmp_pa
     events = []
     monkeypatch.setattr(sweep, "load_config", lambda path: cfg)
     monkeypatch.setattr(sweep, "plan_staging", lambda c: _plan("/tmp/Ergo", "/dev/shm/Ergo"))
+    monkeypatch.setattr(sweep, "check_capacity", lambda plan, c: events.append(f"check {c.stage_streams}") or [])
     monkeypatch.setattr(sweep, "evict", lambda files: events.append("evict"))
     monkeypatch.setattr(sweep, "stage_weights",
                         lambda c, plan: events.append(f"stage {c.stage_streams}"))
@@ -82,7 +83,7 @@ def test_a_sweep_runs_in_order_records_each_run_and_cleans_between(sweep, tmp_pa
     monkeypatch.setattr(sys, "argv", ["stage_sweep.py", "--config", "c.yaml", "--streams", "4,8",
                                       "--out", str(out), "--keep-last"])
     sweep.main()
-    assert events == ["evict", "stage 4", "clean /dev/shm/Ergo /tmp/Ergo", "evict", "stage 8"]
+    assert events == ["check 4", "evict", "stage 4", "clean /dev/shm/Ergo /tmp/Ergo", "check 8", "evict", "stage 8"]
     rows = [json.loads(line) for line in out.read_text().splitlines()]
     assert [r["streams"] for r in rows] == [4, 8] and all(r["bytes"] == 2 for r in rows)
     assert cfg.endpoints_file == str(tmp_path / "endpoints.txt")  # its stage/ work dir goes beside --out
@@ -166,3 +167,22 @@ def test_each_node_resolves_and_checks_what_it_deletes(sweep, tmp_path):
     # So is a source, even under a root.
     run = _delete_here(tmp_path, [other], [root], sources=[other])
     assert run.returncode == 1 and "source" in run.stderr and other.is_dir()
+
+
+def test_a_plan_that_does_not_fit_is_never_staged(sweep, tmp_path, monkeypatch, capsys):
+    # Copilot review on PR #8 (P2): unlike aegis launch, the sweep staged each
+    # plan without check_capacity, so a model too big for the stage mounts or
+    # the node's RAM started copying, and could fill tmpfs or run out of memory.
+    staged = []
+    monkeypatch.setattr(sweep, "load_config", lambda path: AegisConfig(stage_dirs=["/tmp"]))
+    monkeypatch.setattr(sweep, "plan_staging", lambda c: _plan("/tmp/Ergo"))
+    monkeypatch.setattr(sweep, "stage_weights", lambda c, plan: staged.append(c.stage_streams))
+
+    def full(plan, config):
+        raise StagingError("model weights do not fit on the node:\n  /tmp (tmpfs) needs 626.1 GB")
+    monkeypatch.setattr(sweep, "check_capacity", full)
+    monkeypatch.setattr(sys, "argv", ["stage_sweep.py", "--config", "c.yaml", "--streams", "8",
+                                      "--out", str(tmp_path / "sweep.jsonl")])
+    with pytest.raises(SystemExit, match="do not fit on the node") as exit_:
+        sweep.main()
+    assert staged == [] and str(exit_.value.code).startswith("Error: ")
