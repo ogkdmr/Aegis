@@ -411,8 +411,9 @@ def cmd_bench(args) -> None:
         host, port = ep.rsplit(":", 1)
         hosts_by_port.setdefault(port, []).append(host)
 
-    # Forward HF_TOKEN to mpiexec ranks if set in the environment
-    hf_token = os.environ.get("HF_TOKEN")
+    # HF_TOKEN, if set, reaches every rank through mpiexec's default --genvall
+    # (PALS exports this process's whole environment). Never put its value on a
+    # command line: argv is visible in ps, PALS logs and --verbose output.
 
     # Build mpiexec command: SPMD per port group, MPMD across groups
     # Write each group's hosts to a temp hostfile (one host per line) to avoid
@@ -444,26 +445,21 @@ def cmd_bench(args) -> None:
         # giving each rank a unique output file even within an SPMD group.
         cmd_str = shlex.join(vllm_args) + " --result-filename rank_${PMIX_RANK}.json"
         if args.conda_env:
-            env_export = f"export HF_TOKEN={shlex.quote(hf_token)}" if hf_token else ""
             activate = f"source {args.conda_env}/bin/activate"
-            parts = [p for p in [activate, env_export, "export HF_HUB_OFFLINE=1", cmd_str] if p]
+            parts = [activate, "export HF_HUB_OFFLINE=1", cmd_str]
             rank_cmd = ["bash", "-c", " && ".join(parts)]
         elif args.apptainer_image:
             image_basename = os.path.basename(args.apptainer_image)
-            env_export = f"export HF_TOKEN={shlex.quote(hf_token)}" if hf_token else ""
             apptainer_cmd = f"apptainer exec /tmp/{image_basename} {cmd_str}"
-            parts = [p for p in [env_export, "export HF_HUB_OFFLINE=1", apptainer_cmd] if p]
+            parts = ["export HF_HUB_OFFLINE=1", apptainer_cmd]
             rank_cmd = ["bash", "-c", " && ".join(parts)]
         else:
-            env_export = f"export HF_TOKEN={shlex.quote(hf_token)}" if hf_token else ""
             module = f"module load {shlex.quote(args.frameworks_module or 'frameworks')}"
-            parts = [p for p in [module, env_export, "export HF_HUB_OFFLINE=1", cmd_str] if p]
+            parts = [module, "export HF_HUB_OFFLINE=1", cmd_str]
             rank_cmd = ["bash", "-l", "-c", " && ".join(parts)]
-        env_flags = ["-env", "HF_TOKEN", hf_token] if hf_token else []
         mpi_cmd.extend([
             "-n", str(len(hosts)),
             "--hostfile", hf.name,
-            *env_flags,
             *rank_cmd,
         ])
 
