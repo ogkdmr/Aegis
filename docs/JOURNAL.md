@@ -13,11 +13,12 @@ Read this before working on the `ergo-support` branch, and append to it after. E
 **Where.** Branch `ergo-support` of `ogkdmr/Aegis` in the worktree `~/wt/aegis-ergo` (based on main `3ee0bd2`). Draft PR: https://github.com/ogkdmr/Aegis/pull/7. Do not modify `~/phd/Aegis`: ExaForge's env imports it as an editable install.
 
 **State.**
-- Implemented and unit-tested (`pytest`: 203 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
+- Implemented and unit-tested (`pytest`: 218 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
 - Reviews found and fixed:
   - eight problems from an independent review;
   - seven from GitHub Copilot's inline review of PR #7;
-  - seven more from Copilot's PR-conversation reviews.
+  - seven more from Copilot's PR-conversation reviews;
+  - two from Copilot's round 4.
 
   See the 2026-12-03 review entry and the Copilot entries below.
 - Defaults reproduce main's rendered scripts byte for byte (`tests/golden/`). There are two intended exceptions:
@@ -223,4 +224,25 @@ Besides inline comments, Copilot posts reviews as PR conversation comments: ever
 **Lessons.**
 - Settings that exist at two levels (a global and a per-model `startup_timeout`, top-level and per-entry model fields) need one owner per level. Test the precedence with a CLI override, not just with a file.
 - The `stage_dirs` self-copy guard had the same shape as an earlier fix (primary only). When fixing a class of bug, check every place it can occur.
+
+## 2026-12-04: Copilot round 4 on PR #7, two more fixes
+Copilot re-reviewed `e1afe8d`, in a 04:20Z conversation comment and inline comment 4795240455. It found two P2s; both were valid. Each got one commit with a regression test that fails on the previous code; the suite went from 203 to 218.
+
+1. **Validation ran before the CLI flags were merged** (`9f95f29`). A file that only the flags make valid was rejected, e.g. TP=6 x PP=3 plus `--pipeline-parallel-size 2`, or a defaults file. `load_config(validate=False)` on the CLI path now validates the merged config once; library callers still get a validated config. Tests: `test_cli_overrides.py::test_cli_flags_can_fix_a_layout_the_file_alone_gets_wrong` and `::test_library_callers_of_load_config_are_still_validated`.
+2. **`dtype` reached the shell unquoted**, so `'$(printf injected)'` ran (`f908247`). It is now restricted to vLLM's `ModelDType` choices (`auto half float16 bfloat16 float float32`, or null) and also shell-quoted. Tests: `test_config.py::test_dtype_must_be_one_of_vllms_choices` and `::test_vllm_dtypes_and_null_are_accepted`, plus `test_instance_template.py::test_dtype_is_shell_quoted_even_unvalidated`.
+
+**Process.** Jobs 9159328 (running) and 9159338 (queued) validate the branch through the editable install of `~/wt/aegis-ergo`, which reads that worktree's `src/` at launch. So this round was done in a separate clone (`/tmp/aegis-ergo-scratch/round4`) and pushed from there. `~/wt/aegis-ergo` is now behind `origin/ergo-support`. Fast-forward it (`git merge --ff-only origin/ergo-support`) once both jobs have left `qstat`.
+
+**Template audit** (every `{{ }}` in `src/aegis/templates/`, per the lesson below):
+- Everything this branch added is now quoted or validated: model, served path, `HF_HUB_CACHE`, dtype, env names and values, extra args, `frameworks_module`.
+- Integers and the PBS host names are safe.
+- Still raw, all inherited from main:
+  - the conda pack and Apptainer image basenames;
+  - `hf_home` (double-quoted);
+  - the PBS fields (`account`, `queue`, `walltime`, `filesystems`, `endpoints_file`, `run_dir`, `aegis_env`);
+  - the model name on the bench line.
+
+  A path with spaces breaks these; the config's author is the job's owner, so this is a robustness follow-up rather than an exposure. Not changed here.
+
+**Lesson.** Every value rendered into a shell word needs both a whitelist (or quoting) and a test with `$(...)`. `dtype` was missed because its default was safe. Audit by searching the templates for `{{ `, not by remembering which fields are user-supplied.
 
