@@ -13,16 +13,18 @@ Read this before working on the `ergo-support` branch, and append to it after. E
 **Where.** Branch `ergo-support` of `ogkdmr/Aegis` in the worktree `~/wt/aegis-ergo` (based on main `3ee0bd2`). Draft PR: https://github.com/ogkdmr/Aegis/pull/7. Do not modify `~/phd/Aegis`: ExaForge's env imports it as an editable install.
 
 **State.**
-- Implemented and unit-tested (`pytest`: 165 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
-- An independent review found eight problems, all fixed (see the last entry).
+- Implemented and unit-tested (`pytest`: 183 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
+- An independent review found eight problems, and GitHub Copilot's review of PR #7 found seven more; all fixed (see the 2026-12-03 review entry and the Copilot entry below).
 - Defaults reproduce main's rendered scripts byte for byte (`tests/golden/`). There are two intended exceptions:
   - the conda-mode `OCL_ICD_*` path now comes from `$CMPLR_ROOT`;
   - the PBS script now has `aegis launch ... || exit 1`.
 - **Validated on Aurora (2026-12-04, job 9158909):** 1-node Ergo through `aegis launch`. That covers staging over `/tmp` + `/dev/shm`, preflight, a healthy endpoint, all API probes and ExaForge's smoke test (see the entry below).
-- Still to validate: the gpt-oss regression (module mode), fail-fast with the old conda pack, and 2-node Ergo.
+- **Validated on Aurora (job 9159053):** the gpt-oss regression in module mode.
+- Still to validate: fail-fast with the old conda pack, and 2-node Ergo.
+- The Copilot fixes landed after those runs. `bcast.c` now starts tar with `posix_spawnp` instead of a shell (unit-tested as a one-rank MPI job), so re-run one staging job (1-node Ergo or the gpt-oss regression) before merging.
 
 **Next, in order.**
-1. Run the remaining validation jobs: gpt-oss regression, fail-fast with a broken conda pack, 2-node Ergo. The 1-node Ergo run is done.
+1. Re-run one staging job on the current HEAD (the bcast spawn change), then the remaining validation jobs: fail-fast with a broken conda pack, and 2-node Ergo. 1-node Ergo and the gpt-oss regression are done.
 2. Fix whatever they surface, then record staging time, time to healthy and memory headroom in ExaForge `plans/swarm.md` (#18 acceptance).
 3. Then: stage only each node's pipeline-stage shards for multi-node instances (#18 item 4), and raise staging throughput (0.76 GB/s single stream; see below). The `PYTHONPATH` switch to `~/ergo/plugin` is done.
 
@@ -180,3 +182,25 @@ Run with Ergo-Aurora-Deploy's `scripts/pbs_aegis_validate.sh`, which calls `aegi
 - **Smoke:** ExaForge tool-call smoke passes (streaming and not) on all three.
 - So main's packing behavior is unchanged in module mode, and the 1-node Ergo path (job 9158909) works too.
 - **Next:** the fail-fast check with the old conda pack, the Copilot review, then merge. After that, 2-node Ergo and faster staging.
+
+## 2026-12-04: GitHub Copilot review of PR #7, seven fixes
+Copilot left seven inline comments on PR #7. Each was valid on inspection. Each is fixed in its own commit, with a regression test that fails on the previous code; for the CLI test that only failed through argparse, this was re-checked against the previous code exported with `git archive`. The suite now has 183 tests.
+
+1. **The token was in argv** (`60ed168`). `submit --remote` ran `qsub -v HF_TOKEN=<value>` over ssh, so the token sat in the ssh argv on both hosts and in the verbose log. It is now sent on the SSH session's stdin; the remote shell reads it into `HF_TOKEN`, and `qsub -v HF_TOKEN` passes it by name. Test: `test_hf_token.py::test_remote_submit_sends_the_token_on_stdin_only`.
+2. **Healthy instances were not re-checked** (`41a268f`). Once an endpoint answered 200, its process was never looked at again, so an instance that died while others were starting was still returned as healthy. Processes are now watched until every instance is settled. Test: `test_fail_fast.py::test_instance_that_exits_after_becoming_healthy_is_not_returned`.
+3. **Model-level CLI flags ignored the config's models** (`71f451c`). With `--config`, model-level flags changed only unused top-level fields. They now replace the setting on the config's model entry. With several models they are rejected: one `--model-source` cannot fit every model, and per-flag rules would surprise. This is documented in the README and `cli.md`. Tests: `test_cli_overrides.py`.
+4. **Template paths were unquoted** (`1c179eb`). The served path, the served name and `HF_HUB_CACHE` are now shell-quoted. Golden renders are unchanged. Tests: `test_instance_template.py::test_paths_with_spaces_reach_vllm_as_one_argument` and `::test_hub_cache_path_is_exported_verbatim`.
+5. **`model_source: .` had no name** (`3dd57dc`). It staged to `/tmp/` and extracted into `/`. Sources are now normalized with `os.path.abspath`, which keeps symlink names, and a source with no name (`/`) is refused. Tests: `test_staging.py::test_relative_model_source_is_staged_under_its_name` and `::test_model_source_without_a_name_is_refused`.
+   - On the previous code the `/` test walked the whole root filesystem: the first test run hung and had to be stopped. The test now fails fast instead.
+6. **The RAM check was skipped for resident weights** (`cb9f499`). It now runs whenever any copy targets a tmpfs mount, even when it adds 0 bytes. Stage dirs no longer count as targets unless something is placed on them. Tests: `test_staging.py::test_resident_weights_still_get_the_ram_headroom_check` and `::test_nothing_staged_skips_the_ram_check`.
+7. **bcast ran tar through a shell** (`dcda081`). It now starts tar with `posix_spawnp` and an argv vector:
+   - `mkdir -p` is done in C;
+   - `--files-from` lists are read verbatim;
+   - `--` ends tar's options before the source name.
+
+   `posix_spawn`, not `fork()`, keeps popen's vfork-like behavior, which matters with the NIC memory registrations of an MPI process. Test: `test_bcast.py`, which compiles bcast and runs it as a one-rank MPI job with spaces in every path (skipped without `mpicc`). I re-checked split staging, the symlink tree and a symlinked source with the new binary, all byte-identical.
+
+**Lessons.**
+- Earlier fixes guarded inputs, but path handling was trusted at every layer between the YAML and the shell: Python string formatting, the Jinja template, C `snprintf` into `popen`. Quote or argv-ify at each boundary.
+- A test of a dangerous input ("/") must not itself be able to do the dangerous thing on old code.
+
