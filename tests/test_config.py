@@ -262,3 +262,17 @@ def test_frameworks_module_must_be_one_module_name(module):
                                     "gcc-runtime/14.3.0-pzdp6un", "mpich/prd/5.0.0.aurora_test.87e2045"])
 def test_real_module_names_are_accepted(module):
     validate_config(AegisConfig(frameworks_module=module))
+
+
+def test_unstaged_download_into_the_node_local_cache_is_rejected():
+    # Copilot review on PR #7: without model_source the download lands in
+    # {hf_home}/hub on the launch node only; unstaged, other nodes never get it.
+    m = ModelConfig(model="org/m", tensor_parallel_size=4, pipeline_parallel_size=6,
+                    download_weights=True, stage_weights=False)
+    with pytest.raises(ValueError, match="first node only"):
+        validate_config(AegisConfig(models=[m]))
+
+
+def test_unstaged_download_into_a_shared_model_source_is_fine():
+    validate_config(AegisConfig(models=[ModelConfig(
+        model="org/m", download_weights=True, stage_weights=False, model_source="/lus/shared/org-m")]))

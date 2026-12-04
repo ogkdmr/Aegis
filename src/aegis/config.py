@@ -220,6 +220,13 @@ def validate_config(config: AegisConfig) -> None:
                 f"An instance larger than one node must use a multiple of {GPUS_PER_NODE} "
                 "tiles (whole nodes)."
             )
+        if m.download_weights and not m.model_source and not m.stage_weights:
+            raise ValueError(
+                f"{name}: download_weights without model_source downloads into {config.hf_home}/hub "
+                "on the first node only, and stage_weights: false would leave every other node "
+                "without the weights. Keep stage_weights, or set model_source to a shared "
+                "directory to download into and serve in place."
+            )
         if m.numa not in NUMA_MODES:
             raise ValueError(f"{name}: numa must be one of {', '.join(NUMA_MODES)}, got {m.numa!r}")
         if not isinstance(m.prewarm, list) or set(m.prewarm) - set(PREWARM_STEPS):
