@@ -25,6 +25,7 @@ from typing import Optional
 from .config import AegisConfig, ModelConfig
 
 GB = 10**9
+BCAST_BUFFER = 2**30  # bytes each running bcast holds on every node (BUFFER_SIZE in tools/bcast.c)
 SHARD_SUFFIX = ".safetensors"
 RAM_FILESYSTEMS = ("tmpfs", "ramfs")
 MOUNTS_FILE = "/proc/self/mounts"
@@ -390,7 +391,9 @@ def check_capacity(
     Each mount's free space (df) must hold what is staged on it. RAM-backed
     mounts (tmpfs) also draw on the node's memory: what they hold together
     must leave ram_headroom_gb of MemAvailable for vLLM and anything else
-    running on the node. Checked on this node; Aurora nodes are identical.
+    running on the node, and still do so while the broadcasts that run at
+    once (up to stage_streams) hold their buffers. Checked on this node;
+    Aurora nodes are identical.
     """
     mounts = read_mounts() if mounts is None else mounts
     summary, problems, hints = [], [], []
@@ -413,9 +416,14 @@ def check_capacity(
     if uses_ram:
         avail = mem_available(meminfo_file)
         left = avail - in_ram
+        # Freed when staging ends, but the staged data is all in memory by then.
+        n = config.stage_streams
+        running = min(n, sum(len(split_copy(c, n)) for c in plan.copies))
+        buffers = running * BCAST_BUFFER
         summary.append(
             f"RAM: {in_ram / GB:.1f} GB staged in memory leaves {left / GB:.1f} GB "
             f"of {avail / GB:.1f} GB MemAvailable (ram_headroom_gb: {config.ram_headroom_gb:g})"
+            + (f"; {running} broadcast buffer(s) take {buffers / GB:.1f} GB more while staging" if running else "")
         )
         if left < config.ram_headroom_gb * GB:
             problems.append(
@@ -423,6 +431,16 @@ def check_capacity(
                 f"of the node's {avail / GB:.1f} GB MemAvailable, below ram_headroom_gb "
                 f"({config.ram_headroom_gb:g} GB) kept for vLLM workers and other processes"
             )
+            hints.append("lower ram_headroom_gb if the node can spare the memory")
+        elif left - buffers < config.ram_headroom_gb * GB:
+            problems.append(
+                f"while staging, {running} concurrent broadcast(s) hold {buffers / GB:.1f} GB of buffers "
+                f"({BCAST_BUFFER / 2**30:g} GiB each, on every node), which with the {in_ram / GB:.1f} GB "
+                f"staged in memory would leave {(left - buffers) / GB:.1f} GB of the node's "
+                f"{avail / GB:.1f} GB MemAvailable, below ram_headroom_gb ({config.ram_headroom_gb:g} GB)"
+            )
+            if n > 1:
+                hints.append("lower stage_streams")
             hints.append("lower ram_headroom_gb if the node can spare the memory")
     if problems:
         hints.append("set stage_weights: false on a model to load it from model_source instead")

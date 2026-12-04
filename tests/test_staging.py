@@ -930,3 +930,27 @@ def test_listed_copies_give_their_dirs_the_source_mode(tmp_path, node):
     cfg.stage_streams = 1  # copied whole: tar keeps the mode itself
     (whole,) = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
     assert whole == [str(ckpt), node["tmp"]]
+
+
+def test_ram_check_counts_the_concurrent_broadcast_buffers(tmp_path, node):
+    # Copilot review on PR #8 (P2): the RAM check counted the staged data but
+    # not the 1 GiB buffer each running broadcast holds on every node.
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    in_ram = sum(plan_staging(cfg, node["mounts"]).usage.values())
+    meminfo = tmp_path / "meminfo_tight"  # 5 GB beyond the data and the headroom: 4 buffers fit, 8 do not
+    meminfo.write_text(f"MemAvailable: {(in_ram + 205 * GB) // 1024} kB\n")
+    cfg.stage_streams = 4
+    summary = check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], str(meminfo))
+    assert summary[-1].endswith("; 4 broadcast buffer(s) take 4.3 GB more while staging")
+    cfg.stage_streams = 8
+    with pytest.raises(StagingError, match=r"8 concurrent broadcast\(s\) hold 8\.6 GB of buffers .*"
+                                           r"leave 196\.\d GB .* below ram_headroom_gb \(200 GB\)") as err:
+        check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], str(meminfo))
+    assert "lower stage_streams" in str(err.value)
+
+
+def test_the_buffer_counted_is_the_one_bcast_allocates():
+    from tests.helpers import REPO_ROOT
+    source = (REPO_ROOT / "tools" / "bcast.c").read_text()
+    shift = int(re.search(r"#define BUFFER_SIZE \(1L << (\d+)\)", source).group(1))
+    assert staging.BCAST_BUFFER == 1 << shift
