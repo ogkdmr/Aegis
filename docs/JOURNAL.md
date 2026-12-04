@@ -2,7 +2,7 @@
 
 Read this before working on the `ergo-support` branch, and append to it after. Entries are newest last. Each one records what was done, what was learned and what comes next, failures included. PBS job ids refer to Aurora jobs.
 
-## Resume here (status as of 2026-12-03)
+## Resume here (status as of 2026-12-04)
 
 **Goal.** Launch Amazon Ergo (1.1T MoE, MXFP4, a 626 GB plain checkpoint) and the existing gpt-oss setups with Aegis on the current Aurora stack. The work tracks four ExaForge issues (Aegis has issues disabled):
 - #14: current stack, pinned module, fail fast, hf_token;
@@ -18,12 +18,13 @@ Read this before working on the `ergo-support` branch, and append to it after. E
 - Defaults reproduce main's rendered scripts byte for byte (`tests/golden/`). There are two intended exceptions:
   - the conda-mode `OCL_ICD_*` path now comes from `$CMPLR_ROOT`;
   - the PBS script now has `aegis launch ... || exit 1`.
-- Not yet run on Aurora: anything that needs a GPU node. The validation jobs are listed in the PR description and in the last entry below.
+- **Validated on Aurora (2026-12-04, job 9158909):** 1-node Ergo through `aegis launch`. That covers staging over `/tmp` + `/dev/shm`, preflight, a healthy endpoint, all API probes and ExaForge's smoke test (see the entry below).
+- Still to validate: the gpt-oss regression (module mode), fail-fast with the old conda pack, and 2-node Ergo.
 
 **Next, in order.**
-1. Run the validation jobs: 1-node Ergo, gpt-oss regression, fail-fast with a broken conda pack, 2-node Ergo.
+1. Run the remaining validation jobs: gpt-oss regression, fail-fast with a broken conda pack, 2-node Ergo. The 1-node Ergo run is done.
 2. Fix whatever they surface, then record staging time, time to healthy and memory headroom in ExaForge `plans/swarm.md` (#18 acceptance).
-3. Then: stage only each node's pipeline-stage shards for multi-node instances (#18 item 4), and switch `PYTHONPATH` to `~/ergo/plugin` once Ergo's `chat-features` is merged.
+3. Then: stage only each node's pipeline-stage shards for multi-node instances (#18 item 4), and raise staging throughput (0.76 GB/s single stream; see below). The `PYTHONPATH` switch to `~/ergo/plugin` is done.
 
 **Test.** `cd ~/wt/aegis-ergo && PYTHONPATH=src ~/.conda/envs/exaforge-env/bin/python -m pytest -q`. `PYTHONPATH` must win over the editable install of `~/phd/Aegis`.
 
@@ -148,3 +149,25 @@ Exact commands and expected results are in the PR description (https://github.co
 2. `configs/gpt_oss_module.yaml`: 3 x TP=4 gpt-oss-120b on 1 node. Expect 3/3 healthy on ports 8000–8002, masks 0-3, 4-7 and 8-11.
 3. `configs/single_model.yaml` with the old conda pack: expect the preflight to fail within minutes on the torch import (MKL), and the job to end.
 4. Optional: `configs/ergo_2node.yaml`, TP=4 x PP=6 over 2 nodes. Expect one endpoint on node 0, and node 1 logging the headless executor.
+
+
+## 2026-12-04: first validation on Aurora: 1-node Ergo through `aegis launch`
+Run with Ergo-Aurora-Deploy's `scripts/pbs_aegis_validate.sh`, which calls `aegis launch` inside a debug allocation, then that repo's `probe_api.py` and ExaForge's `vllm_probe.py smoke --expect-reasoning`.
+- **Job 9158862 failed, with two bugs fixed since.**
+  - (1) With `HF_TOKEN` unset, `_check_gated_models` asked the Hub about `ergo`, a served name for a local checkpoint. A compute node has no direct internet, and the query hung about 9 min before preflight. Fixed in e407dcd: local `model_source` is skipped, and `model_info` gets `timeout=10`.
+  - (2) The wrapper shell had no modules, so preflight died on a bare `FileNotFoundError: mpiexec`. Fixed in 64ceb9d: `aegis launch` checks for `mpiexec` before any slow step and explains the fix. The wrapper now loads the environment.
+- **Job 9158909 passed.**
+  - **Staging plan:** /tmp 312.2 GB + /dev/shm 313.9 GB (of 540.3 GB each), 574.6 GB MemAvailable left of 1200.7 GB.
+  - **Preflight:** passed in 14 s (python 3.12.12, torch 2.13.0a0, vLLM 0.26.1.dev0, 12 tiles).
+  - **Staging:** two broadcasts, then `Linking 32 shard(s) into /tmp/Ergo`.
+  - **Healthy:** 1/1 endpoint, with all 12 API probe checks and ExaForge smoke `--expect-reasoning` passing.
+- **Times:**
+
+  | Step | Staged | From Lustre (earlier jobs) |
+  |---|---|---|
+  | Staging, 626 GB | 822.6 s (0.76 GB/s) | — |
+  | vLLM ready | 140.6 s | 560–600 s |
+  | Weight load | 32.4 s | 370–418 s |
+
+  On one node the first launch (963 s in total) is slower than loading straight from Lustre (about 560 s). Staging pays off on restarts, which are about 2.3 min to healthy, and at scale, where the broadcast is about constant in node count and every node would otherwise read 626 GB from Lustre.
+- **Next:** staging throughput. The two broadcasts run one after the other with a single Lustre read stream each, so run them concurrently and/or use several reader streams per target. Then the remaining validation jobs.
