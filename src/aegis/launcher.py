@@ -212,6 +212,10 @@ def _bcast(bcast_bin: Path, args: list[str], label: str) -> None:
 
 
 _STREAM_POLL = 0.5  # seconds between checks on running broadcasts
+_SHOWN_LINES = 20   # of a concurrent broadcast's output, shown when it ends
+# What a broadcast prints when its node's Slingshot NICs have no resources
+# left for another MPI application, e.g. on Aurora with 16 at once (job 9159963).
+_NICS_EXHAUSTED = "no LE pools available"
 _STOP_GRACE = 30    # seconds a terminated broadcast gets to exit before it is killed
 
 
@@ -291,38 +295,50 @@ def _stop_broadcasts(procs: list[subprocess.Popen]) -> None:
             proc.wait()
 
 
-def _bcast_streams(bcast_bin: Path, jobs: list[tuple[Copy, str, list[str]]], streams: int) -> None:
+def _log_lines(log: Path) -> list[str]:
+    try:
+        return log.read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def _bcast_streams(bcast_bin: Path, jobs: list[tuple[Copy, str, list[str], Path]], streams: int) -> None:
     """Run the broadcasts up to `streams` at a time, one mpiexec each, or exit.
 
-    Each broadcast is reported as it finishes, then the wall time and the
-    aggregate rate. If one fails, the others are stopped (running ones are
-    terminated, the rest never start) and Aegis exits naming the failed one.
+    Each broadcast is reported as it finishes, with the end of its output
+    (mpiexec's, bcast's and tar's, kept in its log file), then the wall time
+    and the aggregate rate. If one fails, the others are stopped (running
+    ones are terminated, the rest never start) and Aegis exits naming the
+    failed one, and saying so if the NICs ran out of resources.
     """
-    total = sum(copy.nbytes for copy, _, _ in jobs)
+    total = sum(job[0].nbytes for job in jobs)
     width = min(streams, len(jobs))
     print(f"Staging weights: {total / GB:.1f} GB in {len(jobs)} broadcast(s), {width} at a time",
           file=sys.stderr)
     pending = list(jobs)
-    running: dict[subprocess.Popen, tuple[Copy, str, float]] = {}
+    running: dict[subprocess.Popen, tuple[Copy, str, Path, float]] = {}
     done = 0
     t0 = time.monotonic()
     try:
         while pending or running:
             while pending and len(running) < streams:
-                copy, label, args = pending.pop(0)
+                copy, label, args, log = pending.pop(0)
                 cmd, env = _bcast_command(bcast_bin, args)
                 print(f"Staging weights: {label} ({copy.nbytes / GB:.1f} GB)", file=sys.stderr)
-                _vlog(f"  [weight-stage] {shlex.join(cmd)}")
+                _vlog(f"  [weight-stage] {shlex.join(cmd)} > {log}")
                 # Concurrent mpiexec must not share one stdin (each forwards it to its rank 0).
-                proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL)
-                running[proc] = (copy, label, time.monotonic())
+                with open(log, "w") as out:
+                    proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                            stderr=subprocess.STDOUT)
+                running[proc] = (copy, label, log, time.monotonic())
             finished = [proc for proc in running if proc.poll() is not None]
             if not finished:
                 time.sleep(_STREAM_POLL)
                 continue
             for proc in finished:
-                copy, label, started = running.pop(proc)
+                copy, label, log, started = running.pop(proc)
                 elapsed = time.monotonic() - started
+                output = _log_lines(log)
                 if proc.returncode == 0:
                     done += 1
                     print(f"Weight staging complete for {label} ({elapsed:.1f}s, "
@@ -330,6 +346,14 @@ def _bcast_streams(bcast_bin: Path, jobs: list[tuple[Copy, str, list[str]]], str
                 else:
                     print(f"Weight staging failed for {label} (exit code {proc.returncode} "
                           f"after {elapsed:.1f}s).", file=sys.stderr)
+                if len(output) > _SHOWN_LINES:
+                    print(f"    ... (all of it in {log})", file=sys.stderr)
+                for line in output[-_SHOWN_LINES:]:
+                    print(f"    {line}", file=sys.stderr)
+                if proc.returncode != 0 and any(_NICS_EXHAUSTED in line for line in output):
+                    print(f"  Hint: a node's Slingshot NICs had no resources left for another broadcast "
+                          f"(\"{_NICS_EXHAUSTED}\"): lower stage_streams, {streams} now. On Aurora "
+                          "8 works and 16 does not.", file=sys.stderr)
             if any(proc.returncode != 0 for proc in finished):
                 if running or pending:
                     print(f"Stopping weight staging: terminating {len(running)} running broadcast(s); "
@@ -392,11 +416,11 @@ def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float |
             # The archive holds the entries, not the dir: it stays private while
             # it is filled, and gets its mode at the end (_finalize_dirs).
             args += ["--private", "--files-from", str(listing), str(copy.source), copy.target]
-        jobs.append((copy, label, args))
+        jobs.append((copy, label, args, work / f"{i}_{copy.source.name}.log"))
 
     t_total = time.monotonic()
     if streams == 1:
-        for copy, label, args in jobs:
+        for copy, label, args, _ in jobs:
             print(f"Staging weights: {copy.source} -> {copy.target} ({copy.nbytes / GB:.1f} GB)",
                   file=sys.stderr)
             _bcast(bcast_bin, args, label)

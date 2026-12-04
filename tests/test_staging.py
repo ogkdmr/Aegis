@@ -697,10 +697,12 @@ class _Bcast:
         return self.returncode
 
 
-def _stage_in_streams(cfg, plan, tmp_path, durations=(), codes=(), interrupt_at=None, unstartable=None):
+def _stage_in_streams(cfg, plan, tmp_path, durations=(), codes=(), interrupt_at=None, unstartable=None,
+                      outputs=()):
     """stage_weights with mpiexec faked. The i-th broadcast started runs
-    durations[i] seconds (default 10) and exits with codes[i] (default 0);
-    the one numbered `unstartable` cannot be started (fork fails).
+    durations[i] seconds (default 10), prints outputs[i] (default nothing)
+    and exits with codes[i] (default 0); the one numbered `unstartable`
+    cannot be started (fork fails).
     Returns the broadcasts in start order, the links broadcasts as (time,
     args, the copies' exit codes then), the most running at once, and how
     stage_weights ended: None, its exit code, or the exception's name."""
@@ -708,8 +710,10 @@ def _stage_in_streams(cfg, plan, tmp_path, durations=(), codes=(), interrupt_at=
     clock = _Clock(interrupt_at)
     procs, links, peak = [], [], [0]
 
-    def popen(cmd, env, stdin):
-        assert cmd[:6] == BCAST and stdin == subprocess.DEVNULL
+    def popen(cmd, env, stdin, stdout=None, stderr=None):
+        assert cmd[:6] == BCAST and stdin == subprocess.DEVNULL and stderr == subprocess.STDOUT
+        if len(procs) < len(outputs):
+            stdout.write(outputs[len(procs)])
         assert env["MPIR_CVAR_CH4_OFI_MAX_NICS"] == "4"
         peak[0] = max(peak[0], 1 + sum(p.returncode is None for p in procs))
         i = len(procs)
@@ -1022,3 +1026,27 @@ def test_links_leave_a_resident_served_dir_on_the_first_node(tmp_path, node):
     assert plan.links[str(source)]
     *_, links = _stage(cfg, plan, tmp_path)
     assert links == ["--no-root-write", str(tmp_path / "run" / "stage" / "links" / "Ergo"), node["tmp"]]
+
+
+LE_POOLS = "start failed on x4204c4s1b0n0: CXI alloc failed on cxi0: no LE pools available\n"
+
+
+@pytest.mark.parametrize("output,hinted", [(LE_POOLS, True), ("tar: model-00007: Cannot open\n", False)])
+def test_a_failed_stream_shows_its_output_and_names_nic_exhaustion(tmp_path, node, capsys, output, hinted):
+    # Aurora job 9159963: with 16 streams, starting them failed on a node with
+    # "CXI alloc failed ... no LE pools available": 16 mpiexec applications at
+    # once used up the Slingshot NICs' resources. Each stream's output now goes
+    # to a log and is shown when it ends; that error adds a hint.
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    cfg.stage_streams = 16
+    plan = plan_staging(cfg, node["mounts"])
+    ok = "bcast: Transferred 18.10 GiB in 30.00 seconds (0.60 GiB/s)\n"
+    procs, _, _, code = _stage_in_streams(cfg, plan, tmp_path, durations=[30, 0.5], codes=[0, 127],
+                                          outputs=[ok, output])
+    assert code == 1
+    err = capsys.readouterr().err
+    failed = err.index("Weight staging failed for")
+    assert f"    {output.strip()}" in err[failed:]  # the failed stream's output, under its line
+    assert ("lower stage_streams" in err) == hinted
+    log = tmp_path / "run" / "stage" / "1_Ergo.log"
+    assert log.read_text() == output  # kept for a look later
