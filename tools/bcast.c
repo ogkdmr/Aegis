@@ -1,3 +1,4 @@
+#define _GNU_SOURCE  /* posix_spawn_file_actions_addfchdir_np (glibc 2.29+) */
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <assert.h>
@@ -35,9 +36,10 @@ static int tar_failed(int status)
 
 /* Start argv (looked up on PATH, no shell, so paths need no quoting) with its
  * stdout (to_child == 0) or stdin (to_child == 1) on a pipe, and return our
- * end of the pipe. posix_spawn avoids fork(), which is unsafe with the NIC
- * memory registrations of an initialized MPI process. */
-static FILE *spawn(char *const argv[], int to_child, pid_t *pid)
+ * end of the pipe. If cwd_fd >= 0, the child starts in that directory.
+ * posix_spawn avoids fork(), which is unsafe with the NIC memory
+ * registrations of an initialized MPI process. */
+static FILE *spawn(char *const argv[], int to_child, pid_t *pid, int cwd_fd)
 {
     int fds[2];
     if (pipe(fds) != 0) return NULL;
@@ -50,6 +52,7 @@ static FILE *spawn(char *const argv[], int to_child, pid_t *pid)
     posix_spawn_file_actions_adddup2(&actions, theirs, target);
     if (theirs != target) posix_spawn_file_actions_addclose(&actions, theirs);
     posix_spawn_file_actions_addclose(&actions, ours);
+    if (cwd_fd >= 0) posix_spawn_file_actions_addfchdir_np(&actions, cwd_fd);
     int rc = posix_spawnp(pid, argv[0], &actions, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&actions);
     close(theirs);
@@ -71,6 +74,21 @@ static int finish(FILE *stream, pid_t pid)
         if (errno != EINTR) return -1;
     }
     return status;
+}
+
+/* Open a directory, refusing a symlink (O_NOFOLLOW) or anything else, or abort. */
+static int open_dir_nofollow(const char *dir)
+{
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        struct stat st;
+        if (lstat(dir, &st) == 0 && S_ISLNK(st.st_mode))
+            fprintf(stderr, "bcast: %s is a symlink: refusing to stage through it\n", dir);
+        else
+            perror(dir);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    return fd;
 }
 
 /* mkdir -p, the last directory with mode (the umask applies) */
@@ -140,7 +158,8 @@ int main(int argc, char **argv) {
                             "  only the entries named in LIST (NUL-terminated paths relative to\n"
                             "  <src>) into <dest>. --dereference copies what symlinks point to.\n"
                             "  --mode gives <dest> those permissions less the umask, created or\n"
-                            "  existing, as tar gives a directory it extracts.\n");
+                            "  existing, as tar gives a directory it extracts; <dest> must not\n"
+                            "  be a symlink.\n");
         }
         MPI_Finalize();
         return 1;
@@ -166,7 +185,7 @@ int main(int argc, char **argv) {
                             "-T", files_from, NULL};
             for (char **arg = rest; *arg; arg++) tar_argv[n++] = *arg;
             tar_argv[n] = NULL;
-            archive = spawn(tar_argv, 0, &archive_pid);
+            archive = spawn(tar_argv, 0, &archive_pid, -1);
         } else {
             char *slash = strrchr(dup, '/');
             char *left, *right;
@@ -184,7 +203,7 @@ int main(int argc, char **argv) {
             char *rest[] = {"-C", left, "-cf", "-", "--", right, NULL};
             for (char **arg = rest; *arg; arg++) tar_argv[n++] = *arg;
             tar_argv[n] = NULL;
-            archive = spawn(tar_argv, 0, &archive_pid);
+            archive = spawn(tar_argv, 0, &archive_pid, -1);
         }
         CHECK_ERROR(!archive, "spawning tar (read)");
         free(dup);
@@ -199,14 +218,21 @@ int main(int argc, char **argv) {
 
     if (!skip_write) {
         CHECK_ERROR(make_dirs(destdir, dest_mode < 0 ? 0777 : (mode_t)dest_mode) != 0, destdir);
-        /* A listed copy's archive holds the entries, not <dest> itself, so it
-         * gets the mode here: an existing dir too, as tar overwrites it. */
-        if (dest_mode >= 0)
-            CHECK_ERROR(chmod(destdir, (mode_t)dest_mode & ~mask) != 0, destdir);
-
-        char *untar_argv[] = {"tar", "-xf", "-", "-C", (char *)destdir, NULL};
-        dest = spawn(untar_argv, 1, &dest_pid);
+        char *untar_into[] = {"tar", "-xf", "-", "-C", (char *)destdir, NULL};
+        char *untar_here[] = {"tar", "-xf", "-", NULL};
+        int dir_fd = -1;
+        if (dest_mode >= 0) {
+            /* A listed copy's archive holds the entries, not <dest> itself, so
+             * <dest> is the staged dir: refuse a symlink there, set its mode
+             * through the open dir (an existing dir too, as tar overwrites it),
+             * and start tar in that very dir, so that replacing the path later
+             * cannot redirect either. Its parents are trusted, as before. */
+            dir_fd = open_dir_nofollow(destdir);
+            CHECK_ERROR(fchmod(dir_fd, (mode_t)dest_mode & ~mask) != 0, destdir);
+        }
+        dest = spawn(dir_fd >= 0 ? untar_here : untar_into, 1, &dest_pid, dir_fd);
         CHECK_ERROR(!dest, "spawning tar (write)");
+        if (dir_fd >= 0) close(dir_fd);
     }
 
     // --- STREAMING LOOP ---

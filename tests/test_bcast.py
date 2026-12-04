@@ -142,6 +142,25 @@ def test_mode_gives_a_listed_copys_dir_the_mode_a_whole_tree_copy_gets(bcast, tm
         assert _run(bcast, "--mode", bad, "--files-from", str(listing), str(ckpt), str(target)).returncode != 0
 
 
+def test_a_symlinked_destination_is_refused_and_never_followed(bcast, tmp_path):
+    # Copilot review on PR #8 (P1): make_dirs accepted a symlink as the
+    # destination, and the mode was set through it: a stale /tmp/Ergo linking
+    # to someone's private dir made that dir 0755, and tar wrote into it.
+    ckpt = _checkpoint(tmp_path)
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "notes.txt").write_text("mine")
+    private.chmod(0o700)
+    dest = tmp_path / "node tmp" / ckpt.name
+    dest.parent.mkdir()
+    dest.symlink_to(private)
+    listing = tmp_path / "all.list"
+    listing.write_bytes(b"".join(os.fsencode(n) + b"\0" for n in sorted(os.listdir(ckpt))))
+    run = _run(bcast, "--mode", "755", "--files-from", str(listing), str(ckpt), str(dest))
+    assert run.returncode != 0 and "symlink" in run.stderr
+    assert _mode(private) == 0o700 and os.listdir(private) == ["notes.txt"]
+
+
 # Stand-in for tar on PATH: extractions wait until all of them have started,
 # then take their stream slowly, so they really write into one dir at once.
 _GATED_TAR = """#!/bin/bash
