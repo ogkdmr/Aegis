@@ -363,3 +363,21 @@ Watch for:
 - **Memory.** Each stream holds 1 GiB per node while staging.
 
 Follow-ups: double-buffering in `bcast.c` (one stream overlapping its read and write), and splitting HF cache trees by blob. Both are untouched here.
+
+## 2026-12-04: concurrent staging measured on Aurora (job 9159878, 2 nodes)
+
+**Setup.**
+- `tools/pbs_stage_sweep.sh` on 2 `debug-scaling` nodes ran `tools/stage_sweep.py` with `configs/ergo.yaml`, which also has `stage_dirs: [/tmp, /dev/shm]`, at `stage_streams` 4 and then 8.
+- Each run staged Ergo's 626.1 GB to both nodes, with the head node's page cache dropped first (posix_fadvise DONTNEED; "Cached" stayed at 20–45 GB, far below the checkpoint, so later runs read Lustre cold). The staged copies were deleted on both nodes afterwards.
+- Then `aegis launch` with the config, at `stage_streams` 4, which was its value at the time.
+
+| `stage_streams` | Time | Aggregate | Speed-up |
+|---|---|---|---|
+| 1 (earlier jobs: 9159562, 1 node; 9159761, 16 nodes) | 832 s / 884 s | 0.75 / 0.71 GB/s | 1× |
+| 4 | 275.7 s | 2.27 GB/s | 3.0× |
+| 8 | 191.0 s | 3.28 GB/s | 4.4× |
+
+- **Per stream:** with 4 streams each ran at 0.57–0.61 GB/s, close to one stream alone. So Lustre and the network were far from saturated, and 8 still nearly doubled the aggregate rate over 4.
+- **The launch:** it staged in 275.8 s, the instance was healthy 447.6 s after the launch started, and `/v1/models` answered from `/tmp/Ergo`. Concurrent `mpiexec` broadcasts under PALS work, both in a sweep and in `aegis launch`.
+- **Not exercised:** a failing stream, and the SIGTERM paths.
+- **Result:** both Ergo configs now use `stage_streams: 8`. An Ergo cold start through Aegis drops from about 16 min (830 s of staging plus about 150 s to healthy) to about 6 min. 12 or 16 streams, and double-buffering `bcast.c`, could go further; the sweep tool measures them.
