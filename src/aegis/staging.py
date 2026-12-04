@@ -12,9 +12,12 @@ Face cache tree, models--<org>--<name> with snapshots/, or e.g. a GGUF
 file) is staged into {hf_home}/hub as before and served by model name.
 """
 
+import json
 import os
 import shutil
 import stat
+import sys
+import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -123,6 +126,41 @@ def tree_bytes(path: str | Path) -> int:
     return total
 
 
+def unpacked_bytes(archive: str) -> int:
+    """Bytes a tar archive (e.g. a conda pack) expands to.
+
+    Reading a compressed archive takes a while (about 50 s for a 4.8 GB
+    pack), so the result is cached per archive path, size and mtime under
+    $XDG_CACHE_HOME/aegis (default ~/.cache/aegis).
+    """
+    st = os.stat(archive)
+    key = f"{os.path.realpath(archive)}:{st.st_size}:{st.st_mtime_ns}"
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "aegis" / "unpacked_sizes.json"
+    try:
+        sizes = json.loads(cache.read_text())
+    except (OSError, ValueError):
+        sizes = {}
+    if key not in sizes:
+        print(f"Measuring the unpacked size of {archive} (once per archive) ...", file=sys.stderr)
+        total = 0
+        try:
+            with tarfile.open(archive, "r|*") as tar:
+                for member in tar:
+                    if member.isreg():
+                        total += member.size
+        except (tarfile.TarError, OSError) as exc:
+            raise StagingError(f"{archive} is not a readable tar archive: {exc}") from exc
+        sizes[key] = total
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(sizes))
+            os.replace(tmp, cache)
+        except OSError:
+            pass  # measuring again next time is fine
+    return sizes[key]
+
+
 def read_mounts(mounts_file: str = MOUNTS_FILE) -> dict[str, str]:
     """Mount point -> filesystem type (the last mount on a point wins)."""
     mounts = {}
@@ -196,12 +234,16 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
         plan.usage[mount] = plan.usage.get(mount, 0) + nbytes
         return mount
 
-    # The env is staged first, into /tmp (the instance script expects it there).
+    # The env is staged first, into /tmp (the instance script expects it
+    # there). A conda pack is then unpacked next to its archive, which stays.
     for name, env_file in (("conda_env", config.conda_env), ("apptainer_image", config.apptainer_image)):
         if env_file:
             if not Path(env_file).exists():
                 raise StagingError(f"{name} {env_file} does not exist")
-            account("/tmp", tree_bytes(env_file))
+            nbytes = tree_bytes(env_file)
+            if name == "conda_env":
+                nbytes += unpacked_bytes(env_file)
+            account("/tmp", nbytes)
 
     stage_dirs = config.stage_dirs
     for d in stage_dirs:

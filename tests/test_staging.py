@@ -214,13 +214,23 @@ def test_ram_failure_hints(tmp_path, node):
     assert "To fix: lower ram_headroom_gb if the node can spare the memory; or set stage_weights: false" in str(err.value)
 
 
-def test_conda_env_counts_against_tmp(tmp_path, node):
+def _conda_pack(tmp_path, unpacked: int) -> Path:
+    """A small .tar.gz that expands to `unpacked` bytes."""
+    import tarfile
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(b"\0" * unpacked)
     tarball = tmp_path / "env.tar.gz"
-    with open(tarball, "wb") as f:
-        f.truncate(20 * GB)
+    with tarfile.open(tarball, "w:gz") as tar:
+        tar.add(payload, arcname="lib/payload.bin")
+    return tarball
+
+
+def test_conda_env_counts_against_tmp(tmp_path, node, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    tarball = _conda_pack(tmp_path, 3_000_000)
     node["mounts"]["/tmp"] = "tmpfs"
     cfg = AegisConfig(conda_env=str(tarball), stage_dirs=[node["tmp"]], models=[ModelConfig(model="m")])
-    assert plan_staging(cfg, node["mounts"]).usage["/tmp"] == 20 * GB
+    assert plan_staging(cfg, node["mounts"]).usage["/tmp"] == tarball.stat().st_size + 3_000_000
 
 
 def test_meminfo_parsing(tmp_path):
@@ -431,3 +441,24 @@ def test_split_staging_never_copies_a_source_onto_itself(tmp_path, node):
     assert by_target[str(source)].no_root_write
     assert not by_target[f"{node['tmp']}/Ergo"].no_root_write
     assert plan.usage[os.path.realpath(node["shm"])] == 0  # already resident on this node
+
+
+
+def test_conda_capacity_includes_the_unpacked_env(tmp_path, node, monkeypatch):
+    # Copilot review on PR #7: only the archive was reserved, but /tmp holds
+    # the archive and the env unpacked next to it; a 10 MB env passed with 5 MB free.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    tarball = _conda_pack(tmp_path, 10_000_000)
+    node["mounts"]["/tmp"] = "xfs"
+    node["used"]["/tmp"] = TMPFS_FREE - 5_000_000
+    cfg = AegisConfig(conda_env=str(tarball), models=[ModelConfig(model="m")])
+    with pytest.raises(StagingError, match=r"/tmp \(xfs\) needs 0\.0 GB but has 0\.0 GB free"):
+        check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], node["meminfo"])
+
+
+def test_unpacked_size_is_measured_once_per_archive(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    tarball = _conda_pack(tmp_path, 1_000_000)
+    assert staging.unpacked_bytes(str(tarball)) == 1_000_000
+    with patch("tarfile.open", side_effect=AssertionError("measured twice")):
+        assert staging.unpacked_bytes(str(tarball)) == 1_000_000

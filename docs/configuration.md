@@ -115,7 +115,7 @@ models:
 
 With more than one entry in `stage_dirs`, the `*.safetensors` shards of a plain checkpoint are spread over them: largest first, each to the directory whose filesystem has the most free space left. Everything else (configs, tokenizer, safetensors index) stays in the first directory, which also gets a symlink to every shard placed elsewhere, so vLLM sees one directory. Each file is still read from Lustre once.
 
-**Capacity check.** Before copying anything, `aegis launch` compares what each mount will receive (weights, plus the conda pack or Apptainer image) with its free space (`df`). For RAM-backed mounts (tmpfs), it also checks that the node's `MemAvailable` minus everything staged in memory stays above `ram_headroom_gb`. If either check fails it stops with the numbers and a fix. The check runs on the first node; Aurora nodes are identical. The extracted conda environment is not counted (the headroom covers it).
+**Capacity check.** Before copying anything, `aegis launch` compares what each mount will receive (weights, plus the conda pack or Apptainer image) with its free space (`df`). For RAM-backed mounts (tmpfs), it also checks that the node's `MemAvailable` minus everything staged in memory stays above `ram_headroom_gb`. If either check fails it stops with the numbers and a fix. The check runs on the first node; Aurora nodes are identical. A conda pack counts with its unpacked size as well, since the archive stays in `/tmp` next to the unpacked env. Aegis measures that size once per archive (about a minute for a 5 GB pack) and caches it in `~/.cache/aegis`.
 
 On an Aurora compute node `/tmp` and `/dev/shm` are separate 504G tmpfs mounts sharing 1134 GB of RAM, so a checkpoint over ~500 GB needs both:
 
