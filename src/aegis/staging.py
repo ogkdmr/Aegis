@@ -103,7 +103,8 @@ class StagePlan:
     copies: list[Copy] = field(default_factory=list)
     # Symlinks to create on every node, per served dir: {dir: {name: shard path}}
     links: dict[str, dict[str, str]] = field(default_factory=dict)
-    # Bytes staged per mount point, including the conda env and apptainer image
+    # Bytes staged per mount point, including the conda env and apptainer image.
+    # A mount that only receives data already there is listed with 0.
     usage: dict[str, int] = field(default_factory=dict)
 
 
@@ -183,11 +184,15 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
     plan = StagePlan()
     free_left: dict[str, int] = {}
 
-    def account(dest: str, nbytes: int) -> str:
-        mount = mount_of(dest, mounts)
+    def free(mount: str) -> int:
         if mount not in free_left:
             free_left[mount] = shutil.disk_usage(mount).free
-        free_left[mount] -= nbytes
+        return free_left[mount]
+
+    def account(dest: str, nbytes: int) -> str:
+        """Record nbytes more on dest's mount (0 for data already there)."""
+        mount = mount_of(dest, mounts)
+        free_left[mount] = free(mount) - nbytes
         plan.usage[mount] = plan.usage.get(mount, 0) + nbytes
         return mount
 
@@ -200,7 +205,7 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
 
     stage_dirs = config.stage_dirs
     for d in stage_dirs:
-        account(d, 0)
+        free(mount_of(d, mounts))
     staged: dict[str, Path] = {}  # target dir -> source staged there
     for m in config.models:
         if not m.model_source or not m.stage_weights:
@@ -264,20 +269,23 @@ def check_capacity(
     """
     mounts = read_mounts() if mounts is None else mounts
     summary, problems, hints = [], [], []
-    in_ram = 0
+    in_ram, uses_ram = 0, False
     for mount, need in sorted(plan.usage.items()):
+        fstype = mounts.get(mount, "?")
+        if fstype in RAM_FILESYSTEMS:
+            # Checked even when need is 0: weights already in RAM leave less
+            # MemAvailable, which the check below must still compare.
+            uses_ram = True
+            in_ram += need
         if not need:
             continue
-        fstype = mounts.get(mount, "?")
         free = shutil.disk_usage(mount).free
         summary.append(f"{mount} ({fstype}): {need / GB:.1f} GB of {free / GB:.1f} GB free")
         if need > free:
             problems.append(f"{mount} ({fstype}) needs {need / GB:.1f} GB but has {free / GB:.1f} GB free")
             if len(config.stage_dirs) == 1:
                 hints.append("spread the weights over more RAM-backed dirs, e.g. stage_dirs: [/tmp, /dev/shm]")
-        if fstype in RAM_FILESYSTEMS:
-            in_ram += need
-    if in_ram:
+    if uses_ram:
         avail = mem_available(meminfo_file)
         left = avail - in_ram
         summary.append(

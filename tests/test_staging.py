@@ -394,3 +394,25 @@ def test_model_source_without_a_name_is_refused(node, monkeypatch):
     cfg = AegisConfig(stage_dirs=[node["tmp"]], models=[ModelConfig(model="m", model_source="/")])
     with pytest.raises(StagingError, match="no directory name"):
         plan_staging(cfg, node["mounts"])
+
+
+def test_resident_weights_still_get_the_ram_headroom_check(tmp_path, node):
+    # Copilot review on PR #7: weights already at their target count 0 bytes,
+    # which skipped the RAM check: a node with 100 GB MemAvailable passed
+    # despite ram_headroom_gb: 200.
+    hf_home = Path(node["tmp"]) / "hf_home"
+    tree = make_hf_cache(hf_home, name="models--org--big")
+    cfg = AegisConfig(hf_home=str(hf_home), models=[ModelConfig(model="org/big", model_source=str(tree))])
+    low = tmp_path / "meminfo_low"
+    low.write_text(f"MemAvailable: {100 * GB // 1024} kB\n")
+    plan = plan_staging(cfg, node["mounts"])
+    assert plan.copies[0].no_root_write
+    with pytest.raises(StagingError, match=r"leave 100\.0 GB .* below ram_headroom_gb \(200 GB\)"):
+        check_capacity(plan, cfg, node["mounts"], str(low))
+
+
+def test_nothing_staged_skips_the_ram_check(tmp_path, node):
+    low = tmp_path / "meminfo_low"
+    low.write_text(f"MemAvailable: {10 * GB // 1024} kB\n")
+    cfg = AegisConfig(stage_dirs=[node["tmp"]], models=[ModelConfig(model="org/m")])
+    assert check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], str(low)) == []
