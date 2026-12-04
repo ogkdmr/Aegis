@@ -4,6 +4,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -114,6 +115,31 @@ def test_tar_exit_status_1_fails_the_broadcast(bcast, tmp_path):
     assert "tar error" in run.stderr
 
 
+# Stand-in for tar on PATH: extractions wait until all of them have started,
+# then take their stream slowly, so they really write into one dir at once.
+_GATED_TAR = """#!/bin/bash
+case " $* " in
+  *" -xf "*)
+    touch "$TAR_LOG/$$.started"
+    while [ "$(ls "$TAR_LOG" | grep -c started)" -lt "$TARS" ] && [ "$SECONDS" -lt 20 ]; do sleep 0.05; done
+    date +%s.%N > "$TAR_LOG/$$.begin"
+    "$PYTHON" -c "$TRICKLE" | "$REAL_TAR" "$@"; rc=$?
+    date +%s.%N > "$TAR_LOG/$$.end"
+    exit $rc ;;
+  *) exec "$REAL_TAR" "$@" ;;
+esac
+"""
+_TRICKLE = """import sys, time
+while True:
+    chunk = sys.stdin.buffer.read(16384)
+    if not chunk:
+        break
+    sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
+    time.sleep(0.01)
+"""
+
+
 def test_concurrent_listed_copies_into_one_dir(bcast, tmp_path):
     # stage_streams splits a copy into parts broadcast at once into the same
     # target dir: each bcast creates it (mkdir -p, so EEXIST is fine) and its
@@ -124,15 +150,26 @@ def test_concurrent_listed_copies_into_one_dir(bcast, tmp_path):
     (ckpt / "alias.json").symlink_to("config.json")
     names = sorted(os.listdir(ckpt))
     target = tmp_path / "node tmp" / "Ckpt v2"  # does not exist yet
-    launches = ""
+    stubs, log = tmp_path / "stubs", tmp_path / "tar log"
+    stubs.mkdir()
+    log.mkdir()
+    (stubs / "tar").write_text(_GATED_TAR)
+    (stubs / "tar").chmod(0o755)
+    env = {"TAR_LOG": log, "TARS": 4, "REAL_TAR": shutil.which("tar"), "PYTHON": sys.executable, "TRICKLE": _TRICKLE}
+    script = "export " + " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items())
+    script += f' PATH={shlex.quote(str(stubs))}:"$PATH"; pids=(); '
     for j in range(4):
         listing = tmp_path / f"{j}_Ckpt v2.list"
         listing.write_bytes(b"".join(os.fsencode(n) + b"\0" for n in names[j::4]))
         cmd = shlex.join([str(bcast), "--files-from", str(listing), str(ckpt), str(target)])
-        launches += f"{cmd} & pids+=($!); "
-    run = _login_shell(f'pids=(); {launches}rc=0; for p in "${{pids[@]}}"; do wait "$p" || rc=1; done; exit $rc')
+        script += f"{cmd} & pids+=($!); "
+    script += 'rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc'
+    run = _login_shell(script)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.count("bcast: Transferred") == 4
+    begins = [float(f.read_text()) for f in log.glob("*.begin")]
+    ends = [float(f.read_text()) for f in log.glob("*.end")]
+    assert len(begins) == len(ends) == 4 and max(begins) < min(ends)  # all four extracting at once
     for root, dirs, files in os.walk(ckpt):
         for name in dirs + files:
             src = Path(root) / name

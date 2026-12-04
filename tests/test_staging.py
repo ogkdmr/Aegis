@@ -685,12 +685,13 @@ class _Bcast:
         return self.returncode
 
 
-def _stage_in_streams(cfg, plan, tmp_path, durations=(), codes=(), interrupt_at=None):
+def _stage_in_streams(cfg, plan, tmp_path, durations=(), codes=(), interrupt_at=None, unstartable=None):
     """stage_weights with mpiexec faked. The i-th broadcast started runs
-    durations[i] seconds (default 10) and exits with codes[i] (default 0).
+    durations[i] seconds (default 10) and exits with codes[i] (default 0);
+    the one numbered `unstartable` cannot be started (fork fails).
     Returns the broadcasts in start order, the links broadcasts as (time,
-    args, the copies' exit codes then), the most running at once, and the
-    exit code if Aegis exited ("interrupted" for Ctrl-C)."""
+    args, the copies' exit codes then), the most running at once, and how
+    stage_weights ended: None, its exit code, or the exception's name."""
     cfg.endpoints_file = str(tmp_path / "run" / "aegis_endpoints.txt")
     clock = _Clock(interrupt_at)
     procs, links, peak = [], [], [0]
@@ -700,6 +701,8 @@ def _stage_in_streams(cfg, plan, tmp_path, durations=(), codes=(), interrupt_at=
         assert env["MPIR_CVAR_CH4_OFI_MAX_NICS"] == "4"
         peak[0] = max(peak[0], 1 + sum(p.returncode is None for p in procs))
         i = len(procs)
+        if i == unstartable:
+            raise BlockingIOError(11, "Resource temporarily unavailable")
         procs.append(_Bcast(clock, cmd[6:], durations[i] if i < len(durations) else 10,
                             codes[i] if i < len(codes) else 0))
         return procs[-1]
@@ -718,8 +721,8 @@ def _stage_in_streams(cfg, plan, tmp_path, durations=(), codes=(), interrupt_at=
             launcher.stage_weights(cfg, plan)
         except SystemExit as exc:
             code = exc.code
-        except KeyboardInterrupt:
-            code = "interrupted"
+        except (KeyboardInterrupt, OSError) as exc:
+            code = type(exc).__name__
     return procs, links, peak[0], code
 
 
@@ -766,6 +769,7 @@ def test_streams_run_at_most_n_at_once_and_report_as_they_finish(tmp_path, node,
     assert [p.args[-1] for p in procs] == [f"{node['tmp']}/Ergo", f"{node['shm']}/Ergo"] * 3
     err = capsys.readouterr().err.splitlines()
     finished = [line for line in err if line.startswith("Weight staging complete for ")]
+    assert len(finished) == 7  # six parts, then the shard links
     # Reported in the order they finished: parts 1/3 to shm (t=10), 2/3 to tmp (20), ...
     expected = [(1, 10, "shm"), (2, 20, "tmp"), (3, 5, "tmp"), (1, 30, "tmp"), (2, 25, "shm"), (3, 15, "shm")]
     for line, (n, (part, secs, d)) in zip(finished, enumerate(expected, 1)):
@@ -838,7 +842,16 @@ def test_interrupt_stops_the_running_streams(tmp_path, node):
     cfg.stage_streams = 2
     plan = plan_staging(cfg, node["mounts"])
     procs, links, _, code = _stage_in_streams(cfg, plan, tmp_path, interrupt_at=3)
-    assert code == "interrupted" and len(procs) == 2
+    assert code == "KeyboardInterrupt" and len(procs) == 2
+    assert all(p.terminated for p in procs) and links == []
+
+
+def test_streams_are_stopped_if_another_cannot_start(tmp_path, node):
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    cfg.stage_streams = 4
+    plan = plan_staging(cfg, node["mounts"])
+    procs, links, _, code = _stage_in_streams(cfg, plan, tmp_path, unstartable=2)
+    assert code == "BlockingIOError" and len(procs) == 2
     assert all(p.terminated for p in procs) and links == []
 
 
@@ -859,6 +872,18 @@ def test_every_concurrent_broadcast_has_its_own_label(tmp_path, node, capsys):
               for line in err.splitlines() if line.startswith(f"Staging weights: {ckpt}")]
     assert len(labels) == len(set(labels)) == 4
     assert f"Weight staging failed for {ckpt} -> {node['tmp']}/Ckpt, dereferenced, part 2/2 (exit code 1" in err
+
+
+def test_parts_of_a_resident_copy_skip_the_root_write(tmp_path, node):
+    import shutil as sh
+    source = Path(node["shm"]) / "Ergo"  # this node already holds the /dev/shm half
+    sh.move(str(make_ergo(tmp_path / "build")), str(source))
+    cfg = _ergo_config(source, [node["tmp"], node["shm"]])
+    cfg.stage_streams = 2
+    procs, _, _, code = _stage_in_streams(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
+    assert code is None and len(procs) == 4
+    assert [p.args[0] == "--no-root-write" for p in procs] == [p.args[-1] == str(source) for p in procs]
+    assert sum(p.args[0] == "--no-root-write" for p in procs) == 2
 
 
 def test_broadcast_that_ignores_sigterm_is_killed_after_the_grace_period():
