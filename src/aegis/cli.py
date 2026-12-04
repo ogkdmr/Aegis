@@ -109,6 +109,8 @@ def _build_config(args) -> AegisConfig:
             config = AegisConfig()
         merge_cli_args(config, args)
         _normalize_models(config)
+        if any(not m.model for m in config.models):
+            raise ValueError("a model needs a name: pass --model or set model: in the config")
         validate_config(config)
     except ValueError as exc:
         print(f"Error: invalid configuration: {exc}", file=sys.stderr)

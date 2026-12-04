@@ -67,3 +67,22 @@ def test_cli_startup_timeout_wins_over_a_top_level_one(tmp_path, monkeypatch, ca
     embedded = yaml.safe_load(body)
     assert embedded["startup_timeout"] == 1800
     assert "startup_timeout" not in embedded["models"][0]
+
+
+def test_model_settings_wait_for_a_model_name_from_the_cli(tmp_path, monkeypatch, capsys):
+    # Copilot review on PR #7: a defaults YAML without `model:` lost its model
+    # settings when --model supplied the name (staging on, bfloat16, harmony).
+    cfg = tmp_path / "defaults.yaml"
+    cfg.write_text("account: A\nstage_weights: false\ndtype: null\nprewarm: []\ninstances: 2\n")
+    script = _submit_dry_run(tmp_path, monkeypatch, capsys, "--config", str(cfg), "--model", "org/m")
+    (model,) = _embedded_models(script)
+    assert model == {"model": "org/m", "instances": 2, "stage_weights": False, "dtype": None, "prewarm": []}
+
+
+def test_model_settings_without_any_model_name_are_an_error(tmp_path, monkeypatch, capsys):
+    cfg = tmp_path / "defaults.yaml"
+    cfg.write_text("account: A\ndtype: null\n")
+    with pytest.raises(SystemExit) as exit_:
+        _submit_dry_run(tmp_path, monkeypatch, capsys, "--config", str(cfg))
+    assert exit_.value.code == 1
+    assert "pass --model or set model:" in capsys.readouterr().err

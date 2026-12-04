@@ -257,9 +257,11 @@ def load_config(path: str | Path) -> AegisConfig:
     top_model_keys = model_keys - {"startup_timeout"}
 
     raw_models = data.pop("models", None)
-    if not raw_models and data.get("model"):
+    top_level_model = {k: v for k, v in data.items() if k in top_model_keys}
+    if not raw_models and top_level_model:
         # Single-model config: the per-model settings live at the top level.
-        raw_models = [{k: v for k, v in data.items() if k in top_model_keys}]
+        # Without `model:` (a defaults file) the entry waits for --model.
+        raw_models = [top_level_model]
     elif raw_models:
         ignored = sorted(k for k in data if k in top_model_keys)
         if ignored:
