@@ -406,3 +406,34 @@ Copilot reviewed the whole PR at `64abc2b` and posted seven findings, all valid.
 - the guarded per-node delete, unit-tested locally.
 
 The next sweep or launch exercises both.
+
+## 2026-12-04: Copilot's final round on PR #8 (three P1s), and 16 streams on Aurora (job 9159963)
+Copilot's final review at `060cedc` found three P1s in the round-1 fixes. The work was done in a new worktree, `~/wt/aegis-stage-par2`, because job 9159963 read `~/wt/aegis-stage-par`. Each fix has regression tests that fail on `060cedc`; the suite went from 306 to 321. Run against an export of `060cedc`, the 22 tests that fail are this round's 14 regression tests and the 8 whose pinned commands changed.
+
+1. **A symlinked destination was followed** (`869fb08`). `make_dirs` accepted a stale link at a listed copy's target, and the chmod and tar went through it, e.g. widening a private 0700 dir to 0755.
+   - `bcast` now opens the target with `O_DIRECTORY|O_NOFOLLOW` and refuses a symlink.
+   - It sets the mode with `fchmod` on that fd, and starts tar in that very dir (`posix_spawn_file_actions_addfchdir_np`, glibc 2.29+; Aurora has 2.38). Replacing the path after the check therefore redirects neither.
+   - The target's parents (the stage dir and above) are still trusted; whole-tree copies are unchanged.
+2. **Read-only checkpoints failed** (`ba35ae5`). The final mode was applied before tar ran, so a 0555 checkpoint gave a dir tar could not write into. The links tree had the same problem, chmodded before its links were made.
+   - `bcast --private`, which replaces `--mode`, keeps the dir 0700 while it is filled, created or existing.
+   - After every part, both copies of a dir and the links, one pass on every node (`mpiexec -ppn 1 python -I -c`) gives each listed dir what a whole-tree copy would: the source's bits & 0777, less that node's umask. It uses `O_NOFOLLOW` plus `fchmod`, refuses symlinks, and on node 0 (`PALS_RANKID`) leaves a resident dir, the source itself, alone.
+   - The links tree is 0700, so the served dir stays private until that pass.
+   - Found while doing this: the links broadcast wrote into a first node's resident served dir, replacing the source's shards with links. It now skips the root write there.
+3. **Sweep cleanup could still delete pre-existing or original data** (`80e88e5`, `bec586c`).
+   - The sweep now protects every configured model's source, staged or served in place, and the resolved targets of every link a `--dereference` copy reads.
+   - Before staging, it checks on every node (`--fresh-here`) that no target exists yet, so cleanup deletes only what the sweep made.
+
+**Job 9159963** (2 nodes, `pbs_stage_sweep.sh` at `060cedc`, `STREAMS=16,8`): 16 concurrent broadcasts failed to start on the second node with `start failed on x4204c4s1b0n0: CXI alloc failed on cxi0: no LE pools available`, the same for cxi1-cxi7, and the sweep exited 1 after 6 s.
+- So 16 PALS applications at once use up a node's Slingshot NIC resources, while 8 worked in job 9159878. 8 is the measured maximum on Aurora.
+- The failure path itself worked: the failed part was named, the rest stopped, and the exit status was 1.
+- Follow-ups:
+  - `aa1ae20`: each concurrent broadcast's output now goes to `stage/<i>_<name>.log` and is shown when it ends; that error adds a hint to lower `stage_streams`.
+  - `1e3ea5e`: `aegis submit` and `aegis launch` warn above 8 (a warning, since other systems differ), and `configuration.md` records the limit.
+
+**Still needs a node run:**
+- `bcast --private` with `fchdir`;
+- the per-node finalize pass, and `PALS_RANKID` deciding which node keeps a resident dir;
+- the sweep's per-node `--fresh-here` check;
+- the hint matching the real CXI message.
+
+All of these are tested on the login node: real bcast as one-rank jobs, and the helpers run locally.
