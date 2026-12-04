@@ -69,12 +69,22 @@ def evict(files: list[Path]) -> None:
 
 
 def staged_paths(plan: StagePlan, roots: list[str]) -> list[str]:
-    """The plan's targets and served dirs, each strictly inside one of *roots*."""
+    """The plan's targets and served dirs, each strictly inside one of *roots*.
+
+    None may be, hold or lie inside a copy's source: a source already in a
+    stage dir (e.g. /tmp/Ergo with stage_dirs [/tmp]) is its own target, and
+    deleting it would lose the original.
+    """
     paths = sorted({c.target for c in plan.copies} | set(plan.links))
+    sources = sorted({os.path.realpath(c.source) for c in plan.copies})
     for p in paths:
         resolved = os.path.normpath(p)
         if not any(resolved.startswith(os.path.normpath(r) + os.sep) for r in roots):
             raise SystemExit(f"refusing to delete {p}: not inside {roots}")
+        real = os.path.realpath(p)
+        for source in sources:
+            if os.path.commonpath([real, source]) in (real, source):
+                raise SystemExit(f"refusing to delete {p}: it is, holds or lies inside the source {source}")
     return paths
 
 

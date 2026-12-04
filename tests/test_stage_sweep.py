@@ -89,3 +89,24 @@ def test_streams_must_be_positive(sweep, monkeypatch, streams):
     monkeypatch.setattr(sys, "argv", ["stage_sweep.py", "--config", "c.yaml", "--streams", streams])
     with pytest.raises(SystemExit):
         sweep.main()
+
+
+def test_a_source_is_never_deleted(sweep, tmp_path):
+    # Copilot review on PR #8 (P1): with model_source /tmp/Ergo and stage_dirs
+    # [/tmp], the copy is no_root_write and its target is the source itself,
+    # so cleanup deleted the original on the head node.
+    node_tmp = tmp_path / "tmp"
+    resident = node_tmp / "Ergo"
+    resident.mkdir(parents=True)
+    plan = StagePlan(copies=[Copy(resident, str(resident), 1, no_root_write=True)])
+    with pytest.raises(SystemExit, match=r"refusing to delete .*Ergo: .*source"):
+        sweep.staged_paths(plan, [str(node_tmp)])
+    nested = node_tmp / "models" / "Ergo"  # a target that holds a source
+    nested.mkdir(parents=True)
+    with pytest.raises(SystemExit, match="source"):
+        sweep.staged_paths(StagePlan(copies=[Copy(nested, str(node_tmp / "models"), 1)]), [str(node_tmp)])
+    with pytest.raises(SystemExit, match="source"):  # one inside a source
+        sweep.staged_paths(StagePlan(copies=[Copy(resident, str(resident / "sub"), 1)]), [str(node_tmp)])
+    # A source elsewhere in the stage dir is fine: its copy goes to another path.
+    ok = StagePlan(copies=[Copy(nested, str(node_tmp / "Ergo2"), 1)])
+    assert sweep.staged_paths(ok, [str(node_tmp)]) == [str(node_tmp / "Ergo2")]
