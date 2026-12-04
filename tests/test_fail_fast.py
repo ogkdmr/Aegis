@@ -241,3 +241,24 @@ def test_instance_that_exits_after_becoming_healthy_is_not_returned():
     healthy, _ = _wait(eps, ok={8000}, timeout=[600, 5], procs=[dies, _proc(None)])
     assert healthy == []
     assert calls["n"] >= 2
+
+
+def test_instances_that_did_not_come_up_are_stopped_and_deregistered(tmp_path, monkeypatch):
+    # Copilot review on PR #7: with another instance healthy, a timed-out
+    # instance kept running, and the heartbeat could register it later.
+    nodes = fake_nodes(2)
+    cfg = AegisConfig(models=[ModelConfig(model="m", instances=2, tensor_parallel_size=12)])
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    cfg.endpoints_file = str(tmp_path / "run" / "aegis_endpoints.txt")
+    procs = [_proc(None), _proc(None)]
+    heartbeats = [_proc(None), _proc(None)]
+    with patch.object(launcher, "_get_allocated_nodes", return_value=nodes), \
+         patch.object(launcher, "_popen_with_retry", side_effect=procs), \
+         patch.object(launcher.subprocess, "Popen", side_effect=heartbeats) as popen, \
+         patch.object(launcher, "_wait_for_instances", return_value=[(nodes[0], 8000)]):
+        launcher.launch_instances(cfg)
+    assert procs[1].terminate.called and not procs[0].terminate.called
+    assert heartbeats[0].terminate.called and not heartbeats[1].terminate.called
+    registered = [[a for a in call.args[0] if a.startswith("vllm-")] for call in popen.call_args_list]
+    assert registered == [[f"vllm-{n}-8000:{n}:8000:m" for n in nodes], [f"vllm-{nodes[0]}-8000:{nodes[0]}:8000:m"]]
+    assert (tmp_path / "run" / "aegis_endpoints.txt").read_text() == f"{nodes[0]}:8000\n"

@@ -488,6 +488,16 @@ def preflight_env(config: AegisConfig) -> None:
               file=sys.stderr)
 
 
+def _start_heartbeat(config: AegisConfig, endpoints: list[tuple[str, int]],
+                     endpoint_models: dict[tuple[str, int], str], log) -> subprocess.Popen:
+    """Start the heartbeat/registry process for these endpoints."""
+    args = [sys.executable, "-m", "aegis.heartbeat", "--registry-port", str(config.registry_port)]
+    for node, port in endpoints:
+        args.append(f"vllm-{node}-{port}:{node}:{port}:{endpoint_models[(node, port)]}")
+    _vlog(f"  [heartbeat] {shlex.join(args)}")
+    return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+
+
 def _master_port(config: AegisConfig) -> int:
     """torch.distributed port on node 0 of multi-node instances.
 
@@ -594,22 +604,8 @@ def launch_instances(
     # Spawn the heartbeat process which creates the in-memory registry,
     # registers all instances as STARTING, and serves the HTTP query API.
     head_node = nodes[0]
-    heartbeat_args = [
-        sys.executable, "-m", "aegis.heartbeat",
-        "--registry-port", str(config.registry_port),
-    ]
-    for node, port in endpoints:
-        model = endpoint_models[(node, port)]
-        heartbeat_args.append(f"vllm-{node}-{port}:{node}:{port}:{model}")
-
     heartbeat_log = open(log_dir / "heartbeat.log", "w")
-    _vlog(f"  [heartbeat] {shlex.join(heartbeat_args)}")
-    heartbeat = subprocess.Popen(
-        heartbeat_args,
-        stdin=subprocess.DEVNULL,
-        stdout=heartbeat_log,
-        stderr=heartbeat_log,
-    )
+    heartbeat = _start_heartbeat(config, endpoints, endpoint_models, heartbeat_log)
     print(
         f"Heartbeat monitor started. Registry: http://{head_node}:{config.registry_port}  Logs: {log_dir}",
         file=sys.stderr,
@@ -635,6 +631,23 @@ def launch_instances(
             file=sys.stderr,
         )
         sys.exit(1)
+
+    # Stop the instances that did not come up (timed out, or exited): a late
+    # one would serve outside the endpoints file, and the heartbeat would
+    # register it. The heartbeat restarts with the healthy instances only.
+    unhealthy = [(ep, proc) for ep, proc in zip(endpoints, procs) if ep not in healthy]
+    if unhealthy:
+        for _, proc in unhealthy:
+            if proc.poll() is None:
+                proc.terminate()
+        print(
+            f"Stopped {len(unhealthy)} instance(s) that did not become healthy: "
+            + ", ".join(f"{n}:{p}" for (n, p), _ in unhealthy),
+            file=sys.stderr,
+        )
+        heartbeat.terminate()
+        heartbeat.wait(timeout=30)
+        heartbeat = _start_heartbeat(config, healthy, endpoint_models, heartbeat_log)
 
     # The heartbeat loop will naturally transition instances from STARTING to
     # HEALTHY once their /health endpoints respond 200 — no separate update needed.
