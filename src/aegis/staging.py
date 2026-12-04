@@ -55,11 +55,25 @@ def checkpoint_format(path: str | Path) -> str:
     return "other"
 
 
+def source_path(m: ModelConfig) -> Path:
+    """m.model_source as an absolute, normalized path.
+
+    Symlinks are kept, not resolved: a link's own name is the staged name.
+    A source with no name to stage under (e.g. "/") is refused.
+    """
+    source = Path(os.path.abspath(m.model_source))
+    if not source.name:
+        raise StagingError(f"{m.model}: model_source {m.model_source!r} has no directory name to stage under")
+    return source
+
+
 def served_path(m: ModelConfig, stage_dirs: list[str]) -> Optional[str]:
     """Directory vLLM serves for this model, or None to serve it by model name."""
-    if not m.model_source or checkpoint_format(m.model_source) != "plain":
+    if not m.model_source:
         return None
-    source = Path(m.model_source)
+    source = source_path(m)
+    if checkpoint_format(source) != "plain":
+        return None
     if not m.stage_weights:
         return str(source)
     return f"{stage_dirs[0]}/{source.name}"
@@ -67,8 +81,10 @@ def served_path(m: ModelConfig, stage_dirs: list[str]) -> Optional[str]:
 
 def hub_cache(m: ModelConfig) -> Optional[str]:
     """HF hub cache to serve an unstaged HF cache tree from, or None."""
-    if m.model_source and not m.stage_weights and checkpoint_format(m.model_source) == "hf_cache":
-        return str(Path(m.model_source).parent)
+    if m.model_source and not m.stage_weights:
+        source = source_path(m)
+        if checkpoint_format(source) == "hf_cache":
+            return str(source.parent)
     return None
 
 
@@ -189,7 +205,7 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
     for m in config.models:
         if not m.model_source or not m.stage_weights:
             continue
-        source = Path(m.model_source)
+        source = source_path(m)
         if not source.exists():
             raise StagingError(f"{m.model}: model_source {source} does not exist")
         plain = checkpoint_format(source) == "plain"

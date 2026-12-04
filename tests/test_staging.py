@@ -373,3 +373,24 @@ def test_apptainer_sandbox_dir_is_accepted(tmp_path, node):
     node["mounts"]["/tmp"] = "tmpfs"
     cfg = AegisConfig(apptainer_image=str(sandbox), models=[ModelConfig(model="m")])
     assert plan_staging(cfg, node["mounts"]).usage["/tmp"] == 100
+
+
+def test_relative_model_source_is_staged_under_its_name(tmp_path, node, monkeypatch):
+    # Copilot review on PR #7: `model_source: .` has an empty basename, so the
+    # target was "/tmp/" and the whole-tree broadcast extracted into "/".
+    ckpt = make_ergo(tmp_path)
+    monkeypatch.chdir(ckpt)
+    cfg = _ergo_config(".", [node["tmp"]])
+    assert served_path(cfg.models[0], cfg.stage_dirs) == f"{node['tmp']}/Ergo"
+    plan = plan_staging(cfg, node["mounts"])
+    assert plan.copies[0].target == f"{node['tmp']}/Ergo"
+    assert _stage(cfg, plan, tmp_path) == [[str(ckpt), node["tmp"]]]
+
+
+def test_model_source_without_a_name_is_refused(node, monkeypatch):
+    # Before the fix this sized (and would have broadcast) the whole root
+    # filesystem; fail fast here instead of walking it.
+    monkeypatch.setattr(staging, "tree_bytes", lambda p: pytest.fail(f"sized {p}"))
+    cfg = AegisConfig(stage_dirs=[node["tmp"]], models=[ModelConfig(model="m", model_source="/")])
+    with pytest.raises(StagingError, match="no directory name"):
+        plan_staging(cfg, node["mounts"])
