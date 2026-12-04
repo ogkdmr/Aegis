@@ -1,6 +1,6 @@
 {#- Per-model settings. Unset values reproduce the original launch line.
-    The launcher passes model, serve_path, hub_cache, dtype, extra_vllm_args
-    and env values already shell-quoted. -#}
+    The launcher passes model, serve_path, hub_cache, dtype, apptainer_path,
+    extra_vllm_args and env values already shell-quoted. -#}
 {%- set dtype = dtype | default("bfloat16") -%}
 {%- set enforce_eager = enforce_eager | default(true) -%}
 {%- set trust_remote_code = trust_remote_code | default(true) -%}
@@ -9,7 +9,7 @@
 {%- set env = env | default({}) -%}
 {%- set nnodes = nnodes | default(1) -%}
 {%- set numactl = "numactl --cpunodebind=0 --membind=0 " if (numa | default("socket0")) == "socket0" else "" -%}
-{%- set container = "apptainer exec /tmp/" ~ apptainer_image.split('/')[-1] ~ " " if apptainer_image else "" -%}
+{%- set container = "apptainer exec " ~ (apptainer_path | default("/tmp/" ~ apptainer_image.split('/')[-1])) ~ " " if apptainer_image else "" -%}
 #!/bin/bash -l
 
 export PYTHONNOUSERSITE=1

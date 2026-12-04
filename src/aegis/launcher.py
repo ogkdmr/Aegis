@@ -413,7 +413,7 @@ def _model_template_vars(config: AegisConfig, m: ModelConfig) -> dict:
     """Template variables a model's instance and preflight scripts share.
 
     Values that land in shell words (model name, served path, hub cache,
-    dtype, extra args, env values) are shell-quoted here.
+    dtype, apptainer image, extra args, env values) are shell-quoted here.
     """
     path, cache = served_path(m, config.stage_dirs), hub_cache(m)
     return dict(
@@ -431,6 +431,7 @@ def _model_template_vars(config: AegisConfig, m: ModelConfig) -> dict:
         conda_env=config.conda_env,
         frameworks_module=config.frameworks_module,
         apptainer_image=config.apptainer_image,
+        apptainer_path=shlex.quote(f"/tmp/{Path(config.apptainer_image).name}") if config.apptainer_image else None,
         hf_hub_offline=bool(m.model_source),
         serve_path=shlex.quote(path) if path else None,
         hub_cache=shlex.quote(cache) if cache else None,

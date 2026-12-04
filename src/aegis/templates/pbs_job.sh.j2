@@ -55,7 +55,7 @@ bench_args=(
     --conda-env /tmp/conda_env
 {% endif %}
 {% if config.apptainer_image %}
-    --apptainer-image /tmp/{{ config.apptainer_image.split('/')[-1] }}
+    --apptainer-image {{ ("/tmp/" ~ config.apptainer_image.rstrip('/').split('/')[-1]) | shquote }}
 {% endif %}
 {% if config.frameworks_module %}    --frameworks-module {{ config.frameworks_module }}
 {% endif %})

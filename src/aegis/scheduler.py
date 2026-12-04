@@ -29,10 +29,12 @@ def _vlog(*args) -> None:
 
 
 def _get_template_env() -> Environment:
-    return Environment(
+    env = Environment(
         loader=PackageLoader("aegis", "templates"),
         keep_trailing_newline=True,
     )
+    env.filters["shquote"] = lambda value: shlex.quote(str(value))
+    return env
 
 
 def make_run_dir(base: str | Path = ".") -> Path:

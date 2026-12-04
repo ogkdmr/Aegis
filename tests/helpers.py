@@ -48,6 +48,8 @@ _STUBS = {
     "vllm": 'printf "%s\\0" "$@" > "$STUB_OUT/vllm.argv"; env > "$STUB_OUT/vllm.env"',
     # Drop numactl's options and run the command it wraps.
     "numactl": 'while [[ "$1" == --* ]]; do shift; done; exec "$@"',
+    # `apptainer exec IMAGE CMD...`: record the image, run CMD.
+    "apptainer": 'printf "%s\\0" "$@" > "$STUB_OUT/apptainer.argv"; shift 2; exec "$@"',
     "module": 'echo "module $*" >> "$STUB_OUT/module.log"',
     "hostname": 'echo "$STUB_HOSTNAME"',
     "getent": 'echo "10.0.0.${2:8:1}  $2"',  # fake_nodes(i) -> 10.0.0.i
@@ -72,8 +74,11 @@ def run_with_stubs(script: str, tmp_path: Path, hostname: str = "x1000c0s0b0n0")
            "STUB_OUT": str(out), "STUB_HOSTNAME": hostname}
     # Non-login shell, so the real `module` function is not defined.
     proc = subprocess.run(["bash", str(path)], env=env, capture_output=True, text=True, timeout=60)
+    apptainer_file = out / "apptainer.argv"
+    apptainer = apptainer_file.read_text().split("\0")[:-1] if apptainer_file.exists() else None
     argv_file = out / "vllm.argv"
     argv = argv_file.read_text().split("\0")[:-1] if argv_file.exists() else None
     env_file = out / "vllm.env"
     vllm_env = dict(l.split("=", 1) for l in env_file.read_text().splitlines() if "=" in l) if env_file.exists() else None
-    return {"returncode": proc.returncode, "stderr": proc.stderr, "argv": argv, "env": vllm_env}
+    return {"returncode": proc.returncode, "stderr": proc.stderr, "argv": argv, "env": vllm_env,
+            "apptainer": apptainer}

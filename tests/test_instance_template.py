@@ -203,3 +203,21 @@ def test_dtype_is_shell_quoted_even_unvalidated(tmp_path, monkeypatch):
     (inst,) = _launch(m, tmp_path / "launch", monkeypatch)
     argv = run_with_stubs(inst["script"], tmp_path)["argv"]
     assert argv[argv.index("--dtype") + 1] == "$(printf injected)"
+
+
+@needs_bash
+def test_apptainer_image_name_is_not_shell_syntax(tmp_path, monkeypatch):
+    # Copilot review on PR #7 (P1): the image basename was interpolated
+    # unquoted, so "$(...)" in a configured path ran when the instance started.
+    (inst,) = _launch(ModelConfig(model="m", tensor_parallel_size=4), tmp_path / "launch", monkeypatch,
+                      apptainer_image="/images/vllm$(printf INJECTED).sif")
+    run = run_with_stubs(inst["script"], tmp_path)
+    assert run["apptainer"][:2] == ["exec", "/tmp/vllm$(printf INJECTED).sif"]
+    assert run["argv"][:2] == ["serve", "m"]
+
+
+def test_bench_apptainer_image_is_quoted_in_the_pbs_script():
+    from aegis.scheduler import generate_pbs_script
+    cfg = AegisConfig(account="A", bench=True, apptainer_image="/images/vllm$(printf INJECTED).sif",
+                      models=[ModelConfig(model="m")])
+    assert "    --apptainer-image '/tmp/vllm$(printf INJECTED).sif'\n" in generate_pbs_script(cfg, run_dir="/run")
