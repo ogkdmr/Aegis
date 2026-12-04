@@ -171,3 +171,12 @@ Run with Ergo-Aurora-Deploy's `scripts/pbs_aegis_validate.sh`, which calls `aegi
 
   On one node the first launch (963 s in total) is slower than loading straight from Lustre (about 560 s). Staging pays off on restarts, which are about 2.3 min to healthy, and at scale, where the broadcast is about constant in node count and every node would otherwise read 626 GB from Lustre.
 - **Next:** staging throughput. The two broadcasts run one after the other with a single Lustre read stream each, so run them concurrently and/or use several reader streams per target. Then the remaining validation jobs.
+
+## 2026-12-04: gpt-oss regression passes in module mode (job 9159053)
+- `configs/gpt_oss_module.yaml` (3 × TP=4 gpt-oss-120b, `frameworks_module`), launched with Ergo-Aurora-Deploy's `scripts/pbs_aegis_validate.sh` (`SERVED=openai/gpt-oss-120b`).
+- **Staging:** 130.5 GB to `/tmp/hf_home/hub` in 244.2 s (0.53 GB/s); 1071 GB MemAvailable left.
+- **Preflight:** passed in 6 s.
+- **Instances:** 3/3 healthy in 110.1 s, on ports 8000–8002 with masks `0,1,2,3`, `4,5,6,7`, `8,9,10,11`.
+- **Smoke:** ExaForge tool-call smoke passes (streaming and not) on all three.
+- So main's packing behavior is unchanged in module mode, and the 1-node Ergo path (job 9158909) works too.
+- **Next:** the fail-fast check with the old conda pack, the Copilot review, then merge. After that, 2-node Ergo and faster staging.
