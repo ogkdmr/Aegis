@@ -15,9 +15,10 @@ frameworks_module: frameworks/2026.1.0
 stage_dirs: [/tmp, /dev/shm]
 ram_headroom_gb: 200
 # One broadcast reads Lustre at about 0.7 GiB/s (830 s for both halves), so
-# broadcast 4 parts at once, about two per stage dir. Each uses 1 GiB per node
-# while staging. A first guess, to be tuned on a node.
-stage_streams: 4
+# broadcast 8 parts at once, about four per stage dir; each uses 1 GiB per node
+# while staging. Measured on 2 nodes (job 9159878): 626 GB in 191 s with 8
+# streams, 276 s with 4, about 830 s with 1.
+stage_streams: 8
 
 models:
   - model: ergo                      # the served model name

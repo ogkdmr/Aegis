@@ -132,9 +132,10 @@ ram_headroom_gb: 200
 - Each broadcast is reported as it finishes, with its time and rate, and then the total time and aggregate GB/s. The shard symlinks are broadcast after every copy is done.
 - If a broadcast fails, Aegis names it, terminates the ones still running, starts no more, and exits 1.
 - Memory: each broadcast holds a 1 GiB buffer on every node while it runs, so `stage_streams: N` uses N GiB per node during staging. It is freed before vLLM starts. Up to 8 is well within `ram_headroom_gb`.
+- Measured for Ergo on 2 Aurora nodes (job 9159878, `tools/pbs_stage_sweep.sh`, page cache dropped before each run): 626 GB in about 830 s with 1 stream (0.75 GB/s), 276 s with 4 (2.27 GB/s) and 191 s with 8 (3.28 GB/s). `tools/stage_sweep.py` measures other values.
 
 ```yaml
-stage_streams: 4   # 4 broadcasts at once: about two per stage dir with [/tmp, /dev/shm]
+stage_streams: 8   # 8 broadcasts at once: about four per stage dir with [/tmp, /dev/shm]
 ```
 
 ## Startup checks and failures
@@ -150,7 +151,7 @@ While instances start, an instance whose `mpiexec` exits is failed at once rathe
 ```yaml
 frameworks_module: frameworks/2026.1.0
 stage_dirs: [/tmp, /dev/shm]
-stage_streams: 4
+stage_streams: 8
 models:
   - model: ergo
     model_source: /lus/flare/projects/ModCon/ogokdemir/models/Ergo
