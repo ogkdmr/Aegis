@@ -1,3 +1,4 @@
+#define _GNU_SOURCE  /* posix_spawn_file_actions_addfchdir_np (glibc 2.29+) */
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <assert.h>
@@ -35,9 +36,10 @@ static int tar_failed(int status)
 
 /* Start argv (looked up on PATH, no shell, so paths need no quoting) with its
  * stdout (to_child == 0) or stdin (to_child == 1) on a pipe, and return our
- * end of the pipe. posix_spawn avoids fork(), which is unsafe with the NIC
- * memory registrations of an initialized MPI process. */
-static FILE *spawn(char *const argv[], int to_child, pid_t *pid)
+ * end of the pipe. If cwd_fd >= 0, the child starts in that directory.
+ * posix_spawn avoids fork(), which is unsafe with the NIC memory
+ * registrations of an initialized MPI process. */
+static FILE *spawn(char *const argv[], int to_child, pid_t *pid, int cwd_fd)
 {
     int fds[2];
     if (pipe(fds) != 0) return NULL;
@@ -50,6 +52,7 @@ static FILE *spawn(char *const argv[], int to_child, pid_t *pid)
     posix_spawn_file_actions_adddup2(&actions, theirs, target);
     if (theirs != target) posix_spawn_file_actions_addclose(&actions, theirs);
     posix_spawn_file_actions_addclose(&actions, ours);
+    if (cwd_fd >= 0) posix_spawn_file_actions_addfchdir_np(&actions, cwd_fd);
     int rc = posix_spawnp(pid, argv[0], &actions, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&actions);
     close(theirs);
@@ -73,8 +76,23 @@ static int finish(FILE *stream, pid_t pid)
     return status;
 }
 
-/* mkdir -p */
-static int make_dirs(const char *path)
+/* Open a directory, refusing a symlink (O_NOFOLLOW) or anything else, or abort. */
+static int open_dir_nofollow(const char *dir)
+{
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        struct stat st;
+        if (lstat(dir, &st) == 0 && S_ISLNK(st.st_mode))
+            fprintf(stderr, "bcast: %s is a symlink: refusing to stage through it\n", dir);
+        else
+            perror(dir);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    return fd;
+}
+
+/* mkdir -p, the last directory with mode (the umask applies) */
+static int make_dirs(const char *path, mode_t mode)
 {
     char *dir = strdup(path);
     int rc = 0;
@@ -85,7 +103,7 @@ static int make_dirs(const char *path)
             *p = '/';
         }
     }
-    if (rc == 0 && mkdir(dir, 0777) != 0 && errno != EEXIST) rc = -1;
+    if (rc == 0 && mkdir(dir, mode) != 0 && errno != EEXIST) rc = -1;
     free(dir);
     return rc;
 }
@@ -97,6 +115,7 @@ int main(int argc, char **argv) {
     unsigned long long total_bytes = 0;
     int no_root_write = 0;
     int dereference = 0;
+    int private_dest = 0;
 
     clock_gettime(CLOCK_MONOTONIC, &start);
 
@@ -111,6 +130,8 @@ int main(int argc, char **argv) {
             dereference = 1;
         } else if (strcmp(argv[i], "--files-from") == 0 && i + 1 < argc) {
             files_from = strdup(argv[++i]);
+        } else if (strcmp(argv[i], "--private") == 0) {
+            private_dest = 1;
         } else {
             if (npos < 2) positional[npos] = i;
             npos++;
@@ -127,10 +148,13 @@ int main(int argc, char **argv) {
 
     if (npos < 1) {
         if (rank == 0) {
-            fprintf(stderr, "Usage: bcast [--no-root-write] [--dereference] [--files-from LIST] <src> [dest]\n"
+            fprintf(stderr, "Usage: bcast [--no-root-write] [--dereference] [--private] [--files-from LIST] <src> [dest]\n"
                             "  Copies <src> into <dest> on every rank. With --files-from, copies\n"
                             "  only the entries named in LIST (NUL-terminated paths relative to\n"
-                            "  <src>) into <dest>. --dereference copies what symlinks point to.\n");
+                            "  <src>) into <dest>. --dereference copies what symlinks point to.\n"
+                            "  --private keeps <dest>, which must not be a symlink, a directory\n"
+                            "  only its owner can use (0700), created or existing, while it is\n"
+                            "  filled; the caller gives it its final mode afterwards.\n");
         }
         MPI_Finalize();
         return 1;
@@ -156,7 +180,7 @@ int main(int argc, char **argv) {
                             "-T", files_from, NULL};
             for (char **arg = rest; *arg; arg++) tar_argv[n++] = *arg;
             tar_argv[n] = NULL;
-            archive = spawn(tar_argv, 0, &archive_pid);
+            archive = spawn(tar_argv, 0, &archive_pid, -1);
         } else {
             char *slash = strrchr(dup, '/');
             char *left, *right;
@@ -174,7 +198,7 @@ int main(int argc, char **argv) {
             char *rest[] = {"-C", left, "-cf", "-", "--", right, NULL};
             for (char **arg = rest; *arg; arg++) tar_argv[n++] = *arg;
             tar_argv[n] = NULL;
-            archive = spawn(tar_argv, 0, &archive_pid);
+            archive = spawn(tar_argv, 0, &archive_pid, -1);
         }
         CHECK_ERROR(!archive, "spawning tar (read)");
         free(dup);
@@ -188,11 +212,25 @@ int main(int argc, char **argv) {
     pid_t dest_pid = 0;
 
     if (!skip_write) {
-        CHECK_ERROR(make_dirs(destdir) != 0, destdir);
-
-        char *untar_argv[] = {"tar", "-xf", "-", "-C", (char *)destdir, NULL};
-        dest = spawn(untar_argv, 1, &dest_pid);
+        CHECK_ERROR(make_dirs(destdir, private_dest ? 0700 : 0777) != 0, destdir);
+        char *untar_into[] = {"tar", "-xf", "-", "-C", (char *)destdir, NULL};
+        char *untar_here[] = {"tar", "-xf", "-", NULL};
+        int dir_fd = -1;
+        if (private_dest) {
+            /* A listed copy's archive holds the entries, not <dest> itself, so
+             * <dest> is the staged dir. Refuse a symlink there; keep the dir
+             * private and writable while it is filled (an existing one too,
+             * e.g. read-only from an earlier staging), through the open dir;
+             * and start tar in that very dir, so that replacing the path later
+             * cannot redirect either. Its parents are trusted, as before. The
+             * final mode waits until every writer into the dir is done (Aegis
+             * sets it after all of a plan's parts and links). */
+            dir_fd = open_dir_nofollow(destdir);
+            CHECK_ERROR(fchmod(dir_fd, 0700) != 0, destdir);
+        }
+        dest = spawn(dir_fd >= 0 ? untar_here : untar_into, 1, &dest_pid, dir_fd);
         CHECK_ERROR(!dest, "spawning tar (write)");
+        if (dir_fd >= 0) close(dir_fd);
     }
 
     // --- STREAMING LOOP ---

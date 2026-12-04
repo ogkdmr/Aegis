@@ -157,6 +157,7 @@ Instances may use pipeline parallelism (`tiles = tensor_parallel_size x pipeline
 ```yaml
 frameworks_module: frameworks/2026.1.0
 stage_dirs: [/tmp, /dev/shm]       # 626 GB > one 504G tmpfs: spread the shards over both
+stage_streams: 8                   # broadcast 8 parts at once: 626 GB in 191 s (1 GiB per node each)
 models:
   - model: ergo                    # served model name
     model_source: /lus/flare/projects/ModCon/ogokdemir/models/Ergo   # plain checkpoint dir
@@ -211,4 +212,4 @@ Reference documentation for manual setup on each platform:
 
 ## Tools
 
-- **`tools/bcast.c`** — MPI-based tool for efficiently broadcasting model weights to all compute nodes via `tar` streaming. `--files-from LIST` sends only the listed entries of the source.
+- **`tools/bcast.c`** — MPI-based tool for efficiently broadcasting model weights to all compute nodes via `tar` streaming. `--files-from LIST` sends only the listed entries of the source, and `--private` keeps the target dir private while it is filled (Aegis then gives it the source's permissions).

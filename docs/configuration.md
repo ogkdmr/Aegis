@@ -59,6 +59,7 @@ models:
 | `apptainer_image` | `str` | `None` | Path to an Apptainer image to distribute and run vLLM from. |
 | `stage_dirs` | `list[str]` | `[/tmp]` | Node-local directories for plain checkpoint directories (see [Weight staging](#weight-staging)). The first is the directory vLLM serves from. |
 | `ram_headroom_gb` | `float` | `200` | Memory (GB, 10^9 bytes) that must stay available after staging into RAM-backed (tmpfs) directories, for vLLM's worker processes and anything else on the node. |
+| `stage_streams` | `int` | `1` | Weight broadcasts to run at once (see [Weight staging](#weight-staging)). Each holds a 1 GiB buffer on every node while it runs. `1` broadcasts the copies one after the other, as before. On Aurora 8 works and 16 fails to start (`CXI alloc failed ... no LE pools available`): 8 is the measured maximum, and Aegis warns above it. |
 | `registry_port` | `int` | `8471` | Port for the in-process service registry HTTP API. |
 | `startup_timeout` | `int` | `600` | Seconds to wait for instances to become healthy. A model's own `startup_timeout` (in its `models` entry) overrides it; at the top level it is always this global value, which `--startup-timeout` overrides. |
 | `aegis_env` | `str` | `None` | Path to a conda environment containing the aegis package. Used by `submit` to activate the environment in the PBS script. If not set, `aegis submit` automatically detects the active conda environment it is running in. |
@@ -113,15 +114,29 @@ models:
 - A **plain checkpoint directory** (`config.json` at the top) is staged to `{stage_dirs[0]}/<basename>` and served with `vllm serve {stage_dirs[0]}/<basename> --served-model-name <model>`.
 - A **Hugging Face cache tree** (`models--<org>--<name>/` with `snapshots/`) is staged to `{hf_home}/hub/` and served by model name, as before. So is anything else, such as a Mistral-format directory or a GGUF file (set `model` to what vLLM should load).
 
-With more than one entry in `stage_dirs`, the `*.safetensors` shards of a plain checkpoint are spread over them: largest first, each to the directory whose filesystem has the most free space left. Everything else (configs, tokenizer, safetensors index) stays in the first directory, which also gets a symlink to every shard placed elsewhere, so vLLM sees one directory. Each file is still read from Lustre once. Symlinks in a plain checkpoint that point outside it (e.g. into a shared Hugging Face cache), or that are absolute, are copied as the files they point to and counted at their size, so the staged copy never reads from the source filesystem; relative links within the checkpoint stay links. A `model_source` that is itself a symlink, to a directory or to a single file such as a GGUF, is followed.
+With more than one entry in `stage_dirs`, the `*.safetensors` shards of a plain checkpoint are spread over them: largest first, each to the directory whose filesystem has the most free space left. Everything else (configs, tokenizer, safetensors index) stays in the first directory, which also gets a symlink to every shard placed elsewhere, so vLLM sees one directory. Each file is still read from Lustre once. Symlinks in a plain checkpoint that point outside it (e.g. into a shared Hugging Face cache), or that are absolute, are copied as the files they point to and counted at their size, so the staged copy never reads from the source filesystem; relative links within the checkpoint stay links. A `model_source` that is itself a symlink, to a directory or to a single file such as a GGUF, is followed. Every staged directory gets the source directory's permissions, less the umask, as a copy of the whole tree does. Until all its copies and links are in, it is private (0700), so a read-only checkpoint stages too.
 
-**Capacity check.** Before copying anything, `aegis launch` compares what each mount will receive (weights, plus the conda pack or Apptainer image) with its free space (`df`). For RAM-backed mounts (tmpfs), it also checks that the node's `MemAvailable` minus everything staged in memory stays above `ram_headroom_gb`. If either check fails it stops with the numbers and a fix. The check runs on the first node; Aurora nodes are identical. A conda pack counts with its unpacked size as well, since the archive stays in `/tmp` next to the unpacked env. Aegis measures that size once per archive (about a minute for a 5 GB pack) and caches it in `~/.cache/aegis`.
+**Capacity check.** Before copying anything, `aegis launch` compares what each mount will receive (weights, plus the conda pack or Apptainer image) with its free space (`df`). For RAM-backed mounts (tmpfs), it also checks that the node's `MemAvailable` minus everything staged in memory, and minus the broadcast buffers while staging (see below), stays above `ram_headroom_gb`. If either check fails it stops with the numbers and a fix. The check runs on the first node; Aurora nodes are identical. A conda pack counts with its unpacked size as well, since the archive stays in `/tmp` next to the unpacked env. Aegis measures that size once per archive (about a minute for a 5 GB pack) and caches it in `~/.cache/aegis`.
 
 On an Aurora compute node `/tmp` and `/dev/shm` are separate 504G tmpfs mounts sharing 1134 GB of RAM, so a checkpoint over ~500 GB needs both:
 
 ```yaml
 stage_dirs: [/tmp, /dev/shm]
 ram_headroom_gb: 200
+```
+
+**Concurrent streams.** One broadcast reads Lustre as a single `tar` stream, about 0.7 GiB/s on Aurora, so the two halves of Ergo's 626 GB took about 830 s one after the other. With `stage_streams` above 1, Aegis runs that many broadcasts at once, each its own `mpiexec` of `bcast`:
+
+- A copy that lists its entries is split into up to `stage_streams` parts of about equal size, largest entries first, and no part is empty. Plain checkpoints are listed (with `stage_streams` above 1, also one for a single stage dir), and so is a `model_source` that is a symlink to a directory. A copy of a whole tree, such as a Hugging Face cache tree, or of a single file, stays one broadcast.
+- The parts are started in turns: the first part of every copy, then the second, and so on. With two stage dirs the streams fill both at once. A new broadcast starts as soon as one finishes.
+- Each broadcast is reported as it finishes, with its time and rate, and then the total time and aggregate GB/s. The shard symlinks are broadcast after every copy is done.
+- If a broadcast fails, Aegis names it, shows the end of its output (each broadcast's output is kept in the run directory's `stage/<i>_<name>.log`), terminates the ones still running, starts no more, and exits 1.
+- Limit: each broadcast is its own MPI application, and a node's Slingshot NICs have resources for only so many at once. On Aurora 8 streams work (job 9159878), but 16 failed to start (job 9159963) with `CXI alloc failed on cxi0: no LE pools available`, so 8 is the measured maximum there. `aegis submit` and `aegis launch` warn above 8, and a broadcast that fails with that error suggests lowering `stage_streams`.
+- Memory: each broadcast holds a 1 GiB buffer on every node while it runs, so `stage_streams: N` uses N GiB per node during staging. It is freed before vLLM starts. The capacity check counts it: while staging, `MemAvailable` minus the weights in memory and these buffers must stay above `ram_headroom_gb`.
+- Measured for Ergo on 2 Aurora nodes (job 9159878, `tools/pbs_stage_sweep.sh`, page cache dropped before each run): 626 GB in about 830 s with 1 stream (0.75 GB/s), 276 s with 4 (2.27 GB/s) and 191 s with 8 (3.28 GB/s). `tools/stage_sweep.py` measures other values.
+
+```yaml
+stage_streams: 8   # 8 broadcasts at once: about four per stage dir with [/tmp, /dev/shm]
 ```
 
 ## Startup checks and failures
@@ -137,6 +152,7 @@ While instances start, an instance whose `mpiexec` exits is failed at once rathe
 ```yaml
 frameworks_module: frameworks/2026.1.0
 stage_dirs: [/tmp, /dev/shm]
+stage_streams: 8
 models:
   - model: ergo
     model_source: /lus/flare/projects/ModCon/ogokdemir/models/Ergo

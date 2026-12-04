@@ -12,6 +12,10 @@ import yaml
 
 GPUS_PER_NODE = 12  # Aurora
 
+# Concurrent weight broadcasts known to work on Aurora. Each is its own MPI
+# application, and 16 at once used up the Slingshot NICs' resources (job 9159963).
+STAGE_STREAMS_TESTED = 8
+
 NUMA_MODES = ("socket0", "none")
 VLLM_DTYPES = ("auto", "half", "float16", "bfloat16", "float", "float32")  # vLLM's ModelDType
 PREWARM_STEPS = ("harmony",)
@@ -108,6 +112,10 @@ class AegisConfig:
 
     # RAM (GB) that must stay available after staging into RAM-backed dirs
     ram_headroom_gb: float = 200.0
+
+    # Weight broadcasts run at once. With more than one, each copy of listed
+    # entries is split by size into up to this many. Each holds 1 GiB per node.
+    stage_streams: int = 1
 
     # Path to a conda environment containing the aegis package (for submit)
     aegis_env: Optional[str] = None
@@ -227,6 +235,9 @@ def validate_config(config: AegisConfig) -> None:
     config.stage_dirs = [str(Path(d)) for d in dirs]
     if len(set(config.stage_dirs)) != len(config.stage_dirs):
         raise ValueError(f"stage_dirs has duplicates: {dirs!r}")
+    streams = config.stage_streams
+    if isinstance(streams, bool) or not isinstance(streams, int) or streams < 1:
+        raise ValueError(f"stage_streams must be a positive integer, got {streams!r}")
     for m in config.models:
         name = m.model or "<unnamed model>"
         for attr in ("instances", "tensor_parallel_size", "pipeline_parallel_size"):
@@ -287,6 +298,20 @@ def validate_config(config: AegisConfig) -> None:
                 f"{name}: startup_timeout must be a positive number of seconds, "
                 f"got {m.startup_timeout!r}"
             )
+
+
+def stage_streams_warning(config: AegisConfig) -> Optional[str]:
+    """A warning when more broadcasts run at once than Aurora takes, else None.
+
+    Not an error: other systems may take more.
+    """
+    n = config.stage_streams
+    if n <= STAGE_STREAMS_TESTED:
+        return None
+    return (f"stage_streams {n} runs {n} weight broadcasts at once, each its own MPI application on every "
+            f"node. On Aurora {STAGE_STREAMS_TESTED} works, but 16 failed to start with \"CXI alloc failed "
+            "... no LE pools available\": the Slingshot NICs ran out of resources for them. Use "
+            f"{STAGE_STREAMS_TESTED} or fewer there.")
 
 
 def load_config(path: str | Path, validate: bool = True) -> AegisConfig:
@@ -388,7 +413,7 @@ def config_to_yaml(config: AegisConfig) -> str:
         data["frameworks_module"] = config.frameworks_module
     if config.apptainer_image:
         data["apptainer_image"] = config.apptainer_image
-    for name in ("registry_port", "startup_timeout", "stage_dirs", "ram_headroom_gb"):
+    for name in ("registry_port", "startup_timeout", "stage_dirs", "ram_headroom_gb", "stage_streams"):
         if getattr(config, name) != getattr(defaults, name):
             data[name] = getattr(config, name)
 

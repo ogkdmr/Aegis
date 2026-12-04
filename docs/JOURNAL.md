@@ -313,3 +313,134 @@ Round 7 (05:39Z, HEAD `d2f667e`) listed nine items. By the coordinator's call th
 
 **Merge gate.** Fast-forward `~/wt/aegis-ergo`, then run the final staging job at this HEAD. It is the first node run of bcast's `posix_spawn`, `--null`, `--dereference` and strict tar status.
 
+## 2026-12-04: concurrent weight staging (`stage_streams`), not yet run on a node
+Branch `concurrent-staging` (worktree `~/wt/aegis-stage-par`, from main `e8704d5`). Staging 1-node Ergo took about 830 s: two broadcasts of about 312 GB, one after the other, each at 0.70 GiB/s (`bcast: Transferred 290.73 GiB in 415.36 seconds`). A broadcast is one `tar` stream reading Lustre. Reading `bcast.c` also shows why one stream is slow: rank 0 reads a whole 1 GiB chunk from tar, then writes it to the extracting tar, so its Lustre reads and tmpfs writes take turns instead of overlapping.
+
+**What was done.** Each commit has tests; the suite went from 259 to 287 (`PYTHONPATH=~/wt/aegis-stage-par/src ~/.conda/envs/exaforge-env/bin/python -m pytest -q`; the `aegis-ergo` env has no pytest).
+1. **`stage_streams`** (`828276a`): a global integer, default 1. It is validated as a positive integer and written into the job's embedded config when not 1, like `stage_dirs`.
+2. **Splitting** (`f8060d0`):
+   - `staging.split_copy()` splits a copy of listed entries into up to N parts by bytes: largest first, each onto the part with the fewest bytes so far, then the fewest entries. So no part is empty, even when entries weigh nothing (links).
+   - Sizes come from `entry_bytes()`, the planner's own rule.
+   - Whole-tree copies stay one stream.
+   - A plain checkpoint for a single stage dir was copied whole, so it could never split. With `stage_streams > 1` it is now listed, through the multi-dir path; the bytes per mount are unchanged.
+   - Ergo with 4 streams gives parts of 77.7-80.9 GB.
+3. **Running the streams** (`846011a`):
+   - Up to N broadcasts run at once, one `mpiexec` each via `Popen`, polled every 0.5 s. A free stream is refilled at once.
+   - Parts start in turns, the first part of every copy and then the second. So Ergo's 4 streams fill `/tmp` and `/dev/shm` about two each, and an unsplit copy (an HF tree) starts in the first wave.
+   - Each broadcast is reported as it finishes, with its rate, then the total time and the aggregate GB/s.
+   - A failure names the broadcast, terminates the others (kill after 30 s), starts no more, and exits 1. Ctrl-C does the same. The links go out after every copy.
+   - Concurrent `mpiexec` get stdin from `/dev/null`.
+   - With N = 1 the old sequential loop runs.
+4. **Docs and configs** (`596bde0`): `stage_streams: 4` in both Ergo configs, a first guess. `test_docs` now ties the documented examples to `configs/ergo.yaml`.
+5. **Review fixes.** An independent review found no high-severity bugs and led to four commits:
+   - `716398e`: unique labels when a dir has a plain and a dereferenced copy.
+   - `9cf3c71`: a second Ctrl-C during the grace period still kills every stream. The grace-period test had not proved there was one.
+   - `e1fd082`: the real-bcast test now provably overlaps four extractions, plus tests for a stream that cannot start and for resident parts.
+   - `825d0f1`: a docs fix, since symlinked directory sources split too.
+
+**Shared target dirs.** Nothing in `bcast.c` races:
+- `make_dirs` tolerates `EEXIST`.
+- Nothing checks for or cleans up an existing dir.
+- The parts' tar members are disjoint top-level entries.
+- The target dir itself is not a member, so no tar restores its metadata. Only the links tree carries it, and that runs last.
+
+`test_bcast.py::test_concurrent_listed_copies_into_one_dir` runs four real bcasts into one new dir. A stub tar makes them extract at once (all four extracting for about 0.3 s together), and the test fails if `make_dirs` stops tolerating `EEXIST`.
+
+**Verified on the login node.** With N = 1, a mocked run of seven plans on main and on this branch gave identical commands, MPI env, listings, stderr and return values (20 broadcasts). The new tests fail on mutated code: no cap, no grace period, no termination, links before the end, plan order, an empty part, no single-dir listing, colliding labels.
+
+**Not verified: anything on a compute node.** That includes:
+- several `mpiexec` at once in one job under PALS;
+- the real throughput;
+- SIGTERM reaching bcast through `mpiexec`;
+- whether PALS tears down an app whose `mpiexec` was SIGKILLed.
+
+**Next.**
+1. One 1-node Ergo job sweeping `stage_streams` over 1, 2, 4 and 8. Record the wall time, the aggregate GB/s and the node's memory.
+2. Put the best value into both Ergo configs, and update the docs examples (`test_docs` checks they match).
+
+Watch for:
+- **NUMA placement.** With `--cpu-bind numa`, each stream's single rank per node probably lands on the same NUMA domain, with its two tars: about 3 busy processes per stream on socket 0. Check with `--cpu-bind verbose,numa` if the rate stops scaling.
+- **Memory.** Each stream holds 1 GiB per node while staging.
+
+Follow-ups: double-buffering in `bcast.c` (one stream overlapping its read and write), and splitting HF cache trees by blob. Both are untouched here.
+
+## 2026-12-04: concurrent staging measured on Aurora (job 9159878, 2 nodes)
+
+**Setup.**
+- `tools/pbs_stage_sweep.sh` on 2 `debug-scaling` nodes ran `tools/stage_sweep.py` with `configs/ergo.yaml`, which also has `stage_dirs: [/tmp, /dev/shm]`, at `stage_streams` 4 and then 8.
+- Each run staged Ergo's 626.1 GB to both nodes, with the head node's page cache dropped first (posix_fadvise DONTNEED; "Cached" stayed at 20–45 GB, far below the checkpoint, so later runs read Lustre cold). The staged copies were deleted on both nodes afterwards.
+- Then `aegis launch` with the config, at `stage_streams` 4, which was its value at the time.
+
+| `stage_streams` | Time | Aggregate | Speed-up |
+|---|---|---|---|
+| 1 (earlier jobs: 9159562, 1 node; 9159761, 16 nodes) | 832 s / 884 s | 0.75 / 0.71 GB/s | 1× |
+| 4 | 275.7 s | 2.27 GB/s | 3.0× |
+| 8 | 191.0 s | 3.28 GB/s | 4.4× |
+
+- **Per stream:** with 4 streams each ran at 0.57–0.61 GB/s, close to one stream alone. So Lustre and the network were far from saturated, and 8 still nearly doubled the aggregate rate over 4.
+- **The launch:** it staged in 275.8 s, the instance was healthy 447.6 s after the launch started, and `/v1/models` answered from `/tmp/Ergo`. Concurrent `mpiexec` broadcasts under PALS work, both in a sweep and in `aegis launch`.
+- **Not exercised:** a failing stream, and the SIGTERM paths.
+- **Result:** both Ergo configs now use `stage_streams: 8`. An Ergo cold start through Aegis drops from about 16 min (830 s of staging plus about 150 s to healthy) to about 6 min. 12 or 16 streams, and double-buffering `bcast.c`, could go further; the sweep tool measures them.
+
+## 2026-12-04: Copilot review of PR #8, seven fixes
+Copilot reviewed the whole PR at `64abc2b` and posted seven findings, all valid. Each is fixed in its own commit with a regression test that fails on `64abc2b`. I checked this by running the final tests against an export of it: the 17 that fail there are those tests, plus three whose pinned commands now carry `--mode`. The suite went from 295 to 306.
+
+1. **P1, the sweep could delete a resident source** (`40d4875`). With `model_source: /tmp/Ergo` and `stage_dirs: [/tmp]` the copy is its own target, and cleanup ran `rm -rf /tmp/Ergo` on every node. Cleanup now refuses, before staging, any path that is, holds or lies inside a copy's source (resolved).
+2. **P1, cleanup could escape through a symlinked parent** (`65afa0c`). The check was lexical.
+   - `refusals()` now resolves what each path deletes: its parent, keeping the name, since `rm` removes a link itself.
+   - The result must lie strictly inside a resolved root.
+   - The check runs on the head node before staging, and again on every node: `clean()` runs the tool with `--delete-here` under `mpiexec -ppn 1` instead of `rm -rf`. That mode imports `aegis`, so every node needs it on `PYTHONPATH`, which `pbs_stage_sweep.sh` exports and PALS forwards.
+3. **P1, listed copies widened the staged dir's permissions** (`9cc82d1`).
+   - A listed archive holds a dir's entries, not the dir, so `bcast` created the target `0777` less the umask: a `0700` checkpoint was staged `0755`.
+   - A whole-tree copy keeps the mode. Measured with GNU tar 1.34 as a user: the source's bits less the umask, without setuid, setgid or sticky, also over an existing dir.
+   - Affected: `stage_streams > 1` for one dir, and, since PR #7, every multi-dir plan and symlinked source. The final links broadcast also reset the served dir to the links tree's `0755`.
+   - Now `bcast --mode OCTAL` creates or sets the target with those bits less the umask. Listed copies pass the source's mode, and the links tree gets it too.
+   - **With `stage_streams: 1`, listed copies' commands now carry `--mode`**; whole-tree copies are unchanged. The next `aegis launch` recompiles bcast, since `bcast.c` is newer than the binary.
+4. **P2, the RAM check ignored the broadcast buffers** (`9eaab2e`). `check_capacity` now requires `MemAvailable`, minus the data in memory and `min(stage_streams, parts)` × 1 GiB, to stay above `ram_headroom_gb`, and suggests fewer streams. A single stream's one buffer is counted too.
+5. **P2, the sweep skipped the capacity check** (`9728d79`). Each run now plans and checks as `aegis launch` does, and exits with the message before staging.
+6. **P2, eviction missed files under symlinked dirs** (`f5bb5c8`). `source_files` walks with `os.walk(followlinks=copy.dereference)`, visiting each dir once.
+7. **P2, a relative `CONFIG` or `AEGIS_PY` was resolved after the `cd`** (`583b2dd`). Both are now made absolute against `PBS_O_WORKDIR` first.
+
+**Not run on a node:**
+- bcast's `--mode`, unit-tested with the real bcast as one-rank jobs;
+- the guarded per-node delete, unit-tested locally.
+
+The next sweep or launch exercises both.
+
+## 2026-12-04: Copilot's final round on PR #8 (three P1s), and 16 streams on Aurora (job 9159963)
+Copilot's final review at `060cedc` found three P1s in the round-1 fixes. The work was done in a new worktree, `~/wt/aegis-stage-par2`, because job 9159963 read `~/wt/aegis-stage-par`. Each fix has regression tests that fail on `060cedc`; the suite went from 306 to 321. Run against an export of `060cedc`, the 22 tests that fail are this round's 14 regression tests and the 8 whose pinned commands changed.
+
+1. **A symlinked destination was followed** (`869fb08`). `make_dirs` accepted a stale link at a listed copy's target, and the chmod and tar went through it, e.g. widening a private 0700 dir to 0755.
+   - `bcast` now opens the target with `O_DIRECTORY|O_NOFOLLOW` and refuses a symlink.
+   - It sets the mode with `fchmod` on that fd, and starts tar in that very dir (`posix_spawn_file_actions_addfchdir_np`, glibc 2.29+; Aurora has 2.38). Replacing the path after the check therefore redirects neither.
+   - The target's parents (the stage dir and above) are still trusted; whole-tree copies are unchanged.
+2. **Read-only checkpoints failed** (`ba35ae5`). The final mode was applied before tar ran, so a 0555 checkpoint gave a dir tar could not write into. The links tree had the same problem, chmodded before its links were made.
+   - `bcast --private`, which replaces `--mode`, keeps the dir 0700 while it is filled, created or existing.
+   - After every part, both copies of a dir and the links, one pass on every node (`mpiexec -ppn 1 python -I -c`) gives each listed dir what a whole-tree copy would: the source's bits & 0777, less that node's umask. It uses `O_NOFOLLOW` plus `fchmod`, refuses symlinks, and on node 0 (`PALS_RANKID`) leaves a resident dir, the source itself, alone.
+   - The links tree is 0700, so the served dir stays private until that pass.
+   - Found while doing this: the links broadcast wrote into a first node's resident served dir, replacing the source's shards with links. It now skips the root write there.
+3. **Sweep cleanup could still delete pre-existing or original data** (`80e88e5`, `bec586c`).
+   - The sweep now protects every configured model's source, staged or served in place, and the resolved targets of every link a `--dereference` copy reads.
+   - Before staging, it checks on every node (`--fresh-here`) that no target exists yet, so cleanup deletes only what the sweep made.
+
+**Job 9159963** (2 nodes, `pbs_stage_sweep.sh` at `060cedc`, `STREAMS=16,8`): 16 concurrent broadcasts failed to start on the second node with `start failed on x4204c4s1b0n0: CXI alloc failed on cxi0: no LE pools available`, the same for cxi1-cxi7, and the sweep exited 1 after 6 s.
+- So 16 PALS applications at once use up a node's Slingshot NIC resources, while 8 worked in job 9159878. 8 is the measured maximum on Aurora.
+- The failure path itself worked: the failed part was named, the rest stopped, and the exit status was 1.
+- Follow-ups:
+  - `aa1ae20`: each concurrent broadcast's output now goes to `stage/<i>_<name>.log` and is shown when it ends; that error adds a hint to lower `stage_streams`.
+  - `1e3ea5e`: `aegis submit` and `aegis launch` warn above 8 (a warning, since other systems differ), and `configuration.md` records the limit.
+
+**Still needs a node run:**
+- `bcast --private` with `fchdir`;
+- the per-node finalize pass, and `PALS_RANKID` deciding which node keeps a resident dir;
+- the sweep's per-node `--fresh-here` check;
+- the hint matching the real CXI message.
+
+All of these are tested on the login node: real bcast as one-rank jobs, and the helpers run locally.
+
+## 2026-12-04: the final round validated on Aurora (job 9160005, 2 nodes, at 7ac7193)
+- **The sweep** at `stage_streams` 8 passed every new step: the `--fresh-here` check on both nodes, `bcast --private` with its `fchdir` start, the finalize pass under PALS, and the guarded per-node delete. It staged 626.1 GB in 172.5 s (3.63 GB/s), with the page cache dropped first (21.5 GB cached).
+- **Then `aegis launch`** with `configs/ergo.yaml` (8 streams): 16 broadcasts, 8 at a time, staged 626.1 GB in **153.3 s (4.08 GB/s)**, each stream at 0.39–0.46 GiB/s.
+  - The links, the finalize pass and startup followed, and the instance was healthy **317.1 s** after the launch began. `/v1/models` answered from `/tmp/Ergo`.
+  - Ergo's cold start through Aegis is now about 5.3 min, down from about 16 min with one stream at a time.
+- **Across jobs:** 8 streams took 191.0 s (job 9159878), 172.5 s and 153.3 s. The spread comes from Lustre load and from where the nodes sit.

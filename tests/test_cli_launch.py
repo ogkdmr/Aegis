@@ -7,9 +7,9 @@ from aegis import cli
 from aegis.staging import StagePlan, StagingError
 
 
-def _run(tmp_path, *flags, plan_error=None):
+def _run(tmp_path, *flags, plan_error=None, config="models:\n  - model: m\n"):
     cfg = tmp_path / "c.yaml"
-    cfg.write_text("models:\n  - model: m\n")
+    cfg.write_text(config)
     calls = []
 
     def step(name, result=None):
@@ -105,3 +105,21 @@ def test_launch_fails_fast_without_mpiexec(tmp_path, capsys):
     assert exit_.value.code == 1
     err = capsys.readouterr().err
     assert "mpiexec" in err and "module" in err
+
+
+@pytest.mark.parametrize("command", ["launch", "submit"])
+@pytest.mark.parametrize("streams,warned", [(8, False), (16, True)])
+def test_more_streams_than_aurora_takes_get_a_warning(tmp_path, monkeypatch, capsys, command, streams, warned):
+    # Aurora job 9159963: 16 concurrent broadcasts failed to start ("CXI alloc
+    # failed ... no LE pools available"), while 8 worked (job 9159878). Other
+    # systems may take more, so it is a warning, not an error.
+    config = f"stage_streams: {streams}\nmodels:\n  - model: m\n"
+    if command == "launch":
+        assert _run(tmp_path, config=config)[-1] == "launch_instances"  # it still runs
+    else:
+        (tmp_path / "c.yaml").write_text(config)
+        monkeypatch.chdir(tmp_path)
+        with patch.object(cli, "_check_gated_models"):
+            cli.main(["submit", "--config", str(tmp_path / "c.yaml"), "--account", "A", "--dry-run"])
+    err = capsys.readouterr().err
+    assert ("Warning: stage_streams 16" in err and "no LE pools available" in err) == warned

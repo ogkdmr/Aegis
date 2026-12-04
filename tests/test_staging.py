@@ -1,7 +1,12 @@
 """Weight staging: checkpoint detection, layout over stage dirs, capacity checks (ExaForge #18)."""
+import itertools
+import json
 import os
 import re
 import shlex
+import stat
+import subprocess
+import sys
 from collections import namedtuple
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -252,13 +257,23 @@ def test_mount_lookup_uses_the_longest_prefix(tmp_path):
 BCAST = ["mpiexec", "-ppn", "1", "--cpu-bind", "numa", "/x/bcast"]
 
 
-def _stage(cfg: AegisConfig, plan, tmp_path) -> list[list[str]]:
+FINALIZE = ["mpiexec", "-ppn", "1", sys.executable, "-I", "-c"]  # then the program, then the dirs as JSON
+
+
+def _stage(cfg: AegisConfig, plan, tmp_path, finalize: list | None = None) -> list[list[str]]:
+    """The bcast commands stage_weights runs (args after BCAST). The finalize
+    pass, if any, must come last; its dirs go into *finalize*."""
     cfg.endpoints_file = str(tmp_path / "run" / "aegis_endpoints.txt")
     calls = []
     run = lambda cmd, env: calls.append(cmd) or MagicMock(returncode=0)  # noqa: E731
     with patch.object(launcher, "_ensure_bcast", return_value=Path("/x/bcast")), \
          patch.object(launcher.subprocess, "run", side_effect=run):
         launcher.stage_weights(cfg, plan)
+    if calls and calls[-1][:6] == FINALIZE:
+        assert calls[-1][6] == launcher._FINALIZE
+        if finalize is not None:
+            finalize.extend(json.loads(calls[-1][7]))
+        calls = calls[:-1]
     assert all(c[:6] == BCAST for c in calls)
     return [c[6:] for c in calls]
 
@@ -274,10 +289,10 @@ def test_split_broadcasts_then_links(tmp_path, node):
     cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
     plan = plan_staging(cfg, node["mounts"])
     primary, secondary, links = _stage(cfg, plan, tmp_path)
-    assert primary[0] == "--files-from" and primary[2:] == [str(ckpt), f"{node['tmp']}/Ergo"]
-    assert Path(primary[1]).read_bytes().decode().split("\0")[:-1] == plan.copies[0].entries
-    assert secondary[0] == "--files-from" and secondary[2:] == [str(ckpt), f"{node['shm']}/Ergo"]
-    assert Path(secondary[1]).read_bytes().decode().split("\0")[:-1] == plan.copies[1].entries
+    assert primary[:2] == ["--private", "--files-from"] and primary[3:] == [str(ckpt), f"{node['tmp']}/Ergo"]
+    assert Path(primary[2]).read_bytes().decode().split("\0")[:-1] == plan.copies[0].entries
+    assert secondary[:2] == ["--private", "--files-from"] and secondary[3:] == [str(ckpt), f"{node['shm']}/Ergo"]
+    assert Path(secondary[2]).read_bytes().decode().split("\0")[:-1] == plan.copies[1].entries
     tree, dest = links
     assert dest == node["tmp"] and Path(tree).name == "Ergo"
     assert {p.name: os.readlink(p) for p in Path(tree).iterdir()} == plan.links[f"{node['tmp']}/Ergo"]
@@ -373,7 +388,7 @@ def test_symlinked_source_is_copied_through_the_link(tmp_path, node):
     assert copy.entries == sorted(os.listdir(real))  # bcast --files-from: tar -C follows the link
     assert copy.nbytes == staging.tree_bytes(real) > 626 * GB
     (args,) = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
-    assert args[0] == "--files-from" and args[2:] == [str(link), f"{node['tmp']}/Ergo"]
+    assert args[:2] == ["--private", "--files-from"] and args[3:] == [str(link), f"{node['tmp']}/Ergo"]
 
 
 def test_apptainer_sandbox_dir_is_accepted(tmp_path, node):
@@ -472,7 +487,7 @@ def test_file_lists_are_nul_separated(tmp_path, node):
     cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
     plan = plan_staging(cfg, node["mounts"])
     primary_args = _stage(cfg, plan, tmp_path)[0]
-    listed = Path(primary_args[1]).read_bytes()
+    listed = Path(primary_args[primary_args.index("--files-from") + 1]).read_bytes()
     assert listed == b"".join(os.fsencode(e) + b"\0" for e in plan.copies[0].entries)
     assert "evil\n.." in plan.copies[0].entries and ".." not in plan.copies[0].entries
 
@@ -569,3 +584,472 @@ def test_symlinked_single_file_source_is_copied_through_the_link(tmp_path, node)
     assert copy.dereference and copy.entries is None and copy.nbytes == 4_000_000
     (args,) = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
     assert args == ["--dereference", str(link), f"{node['tmp']}/hf_home/hub"]
+
+
+# -- concurrent streams (stage_streams) -------------------------------------------
+
+def test_listed_copies_split_into_balanced_parts(tmp_path, node):
+    ckpt = make_ergo(tmp_path)
+    plan = plan_staging(_ergo_config(ckpt, [node["tmp"], node["shm"]]), node["mounts"])
+    for copy in plan.copies:
+        parts = staging.split_copy(copy, 4)
+        assert len(parts) == 4 and all(p.entries for p in parts)
+        assert sorted(e for p in parts for e in p.entries) == sorted(copy.entries)  # each entry once
+        assert sum(p.nbytes for p in parts) == copy.nbytes
+        for p in parts:
+            assert p.nbytes == sum(staging.entry_bytes(ckpt / e) for e in p.entries)
+            assert (p.source, p.target, p.no_root_write, p.dereference) == \
+                   (copy.source, copy.target, copy.no_root_write, copy.dereference)
+        # Within one 9.7 GB shard of each other (77.7 to 80.9 GB of a 312 GB half).
+        assert max(p.nbytes for p in parts) - min(p.nbytes for p in parts) < 9.7 * GB
+
+
+def test_split_never_makes_an_empty_part(tmp_path):
+    # Links are sent as links and weigh nothing: placed by bytes alone they
+    # would pile onto one part and leave others empty.
+    src = tmp_path / "ckpt"
+    src.mkdir()
+    (src / "model.safetensors").write_bytes(b"x" * 1000)
+    for name in ("a.json", "b.json", "c.json"):
+        (src / name).symlink_to("model.safetensors")
+    copy = staging.Copy(src, "/tmp/ckpt", 1000, entries=sorted(os.listdir(src)))
+    parts = staging.split_copy(copy, 8)  # more streams than entries
+    assert sorted(p.entries for p in parts) == [["a.json"], ["b.json"], ["c.json"], ["model.safetensors"]]
+    assert sorted(p.nbytes for p in parts) == [0, 0, 0, 1000]
+
+
+def test_whole_tree_copies_and_one_stream_are_not_split(tmp_path, node):
+    tree = make_hf_cache(tmp_path)
+    cfg = AegisConfig(hf_home=f"{node['tmp']}/hf_home", stage_streams=4,
+                      models=[ModelConfig(model="openai/gpt-oss-20b", model_source=str(tree))])
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert copy.entries is None and staging.split_copy(copy, 4) == [copy]
+    listed = plan_staging(_ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]]), node["mounts"]).copies[0]
+    assert staging.split_copy(listed, 1) == [listed]
+
+
+def test_dereferenced_entries_are_split_by_their_targets(tmp_path, node):
+    ckpt = _linked_checkpoint(tmp_path)  # model-00002 links to a 5 MB blob outside the checkpoint
+    with open(tmp_path / "blobs" / "shard3", "wb") as f:
+        f.truncate(7_000_000)
+    (ckpt / "model-00003-of-00003.safetensors").symlink_to("../../blobs/shard3")
+    plan = plan_staging(_ergo_config(ckpt, [node["tmp"]]), node["mounts"])
+    deref = next(c for c in plan.copies if c.dereference)
+    parts = staging.split_copy(deref, 2)
+    assert sorted((p.entries, p.nbytes) for p in parts) == [
+        (["model-00002-of-00002.safetensors"], 5_000_000), (["model-00003-of-00003.safetensors"], 7_000_000)]
+    assert all(p.dereference for p in parts)
+
+
+def test_one_stage_dir_is_listed_when_several_streams_can_split_it(tmp_path, node):
+    # Copied whole, a checkpoint for a single stage dir would be one stream
+    # however many were allowed; listed, it splits like a multi-dir copy.
+    ckpt = make_ergo(tmp_path)
+    whole = plan_staging(_ergo_config(ckpt, [node["tmp"]]), node["mounts"])
+    cfg = _ergo_config(ckpt, [node["tmp"]])
+    cfg.stage_streams = 4
+    listed = plan_staging(cfg, node["mounts"])
+    (copy,) = listed.copies
+    assert (copy.target, copy.entries) == (f"{node['tmp']}/Ergo", sorted(os.listdir(ckpt)))
+    assert copy.nbytes == whole.copies[0].nbytes and listed.usage == whole.usage and listed.links == {}
+    assert len(staging.split_copy(copy, 4)) == 4
+
+
+class _Clock:
+    """time.monotonic and time.sleep on a fake clock: only sleeping advances it."""
+    def __init__(self, interrupt_at=None):
+        self.now, self.interrupt_at = 0.0, interrupt_at
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        if self.interrupt_at is not None and self.now >= self.interrupt_at:
+            raise KeyboardInterrupt
+        self.now += seconds
+
+
+class _Bcast:
+    """One broadcast's mpiexec, running `duration` seconds of the fake clock."""
+    def __init__(self, clock, args, duration, code=0, stubborn=False):
+        self.clock, self.args, self.code, self.stubborn = clock, args, code, stubborn
+        self.started, self.end = clock.now, clock.now + duration
+        self.returncode = self.killed_at = None
+        self.terminated = self.killed = False
+
+    def poll(self):
+        if self.returncode is None and self.clock.now >= self.end:
+            self.returncode = self.code
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        if not self.stubborn:  # mpiexec forwards SIGTERM to its ranks
+            self.returncode = -15
+
+    def kill(self):
+        self.killed, self.killed_at, self.returncode = True, self.clock.now, -9
+
+    def wait(self, timeout=None):
+        if self.poll() is None and timeout:
+            self.clock.now = min(self.end, self.clock.now + timeout)  # blocks up to timeout
+        if self.poll() is None:
+            raise subprocess.TimeoutExpired("mpiexec", timeout)
+        return self.returncode
+
+
+def _stage_in_streams(cfg, plan, tmp_path, durations=(), codes=(), interrupt_at=None, unstartable=None,
+                      outputs=()):
+    """stage_weights with mpiexec faked. The i-th broadcast started runs
+    durations[i] seconds (default 10), prints outputs[i] (default nothing)
+    and exits with codes[i] (default 0); the one numbered `unstartable`
+    cannot be started (fork fails).
+    Returns the broadcasts in start order, the links broadcasts as (time,
+    args, the copies' exit codes then), the most running at once, and how
+    stage_weights ended: None, its exit code, or the exception's name."""
+    cfg.endpoints_file = str(tmp_path / "run" / "aegis_endpoints.txt")
+    clock = _Clock(interrupt_at)
+    procs, links, peak = [], [], [0]
+
+    def popen(cmd, env, stdin, stdout=None, stderr=None):
+        assert cmd[:6] == BCAST and stdin == subprocess.DEVNULL
+        if stdout is not None and len(procs) < len(outputs):
+            stdout.write(outputs[len(procs)])
+        logged = stdout is not None and stderr == subprocess.STDOUT
+        assert env["MPIR_CVAR_CH4_OFI_MAX_NICS"] == "4"
+        peak[0] = max(peak[0], 1 + sum(p.returncode is None for p in procs))
+        i = len(procs)
+        if i == unstartable:
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+        procs.append(_Bcast(clock, cmd[6:], durations[i] if i < len(durations) else 10,
+                            codes[i] if i < len(codes) else 0))
+        procs[-1].logged = logged  # its stdout and stderr both go to a log
+        return procs[-1]
+
+    def run(cmd, env):  # sequential: the shard links, then the finalize pass
+        links.append((clock.now, cmd[6:] if cmd[:6] == BCAST else cmd, [p.returncode for p in procs]))
+        return MagicMock(returncode=0)
+
+    code = None
+    with patch.object(launcher, "_ensure_bcast", return_value=Path("/x/bcast")), \
+         patch.object(launcher.subprocess, "Popen", side_effect=popen), \
+         patch.object(launcher.subprocess, "run", side_effect=run), \
+         patch.object(launcher.time, "monotonic", clock.monotonic), \
+         patch.object(launcher.time, "sleep", clock.sleep):
+        try:
+            launcher.stage_weights(cfg, plan)
+        except SystemExit as exc:
+            code = exc.code
+        except (KeyboardInterrupt, OSError) as exc:
+            code = type(exc).__name__
+    return procs, links, peak[0], code
+
+
+def _listed(args) -> list[str]:
+    return Path(args[args.index("--files-from") + 1]).read_bytes().decode().split("\0")[:-1]
+
+
+def test_one_stream_keeps_todays_commands_order_and_output(tmp_path, node, capsys):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    assert cfg.stage_streams == 1
+    plan = plan_staging(cfg, node["mounts"])
+    finalize = []
+    with patch.object(launcher.subprocess, "Popen", side_effect=AssertionError("ran concurrently")), \
+         patch.object(launcher.time, "monotonic", side_effect=itertools.count(0, 2.5)):
+        calls = _stage(cfg, plan, tmp_path, finalize)
+    stage, tmp_ergo, shm_ergo = tmp_path / "run" / "stage", f"{node['tmp']}/Ergo", f"{node['shm']}/Ergo"
+    # Since PR #8's review, listed copies fill private dirs, which get their
+    # mode (the source dir's) in one pass on every node at the end.
+    assert calls == [
+        ["--private", "--files-from", str(stage / "0_Ergo.list"), str(ckpt), tmp_ergo],
+        ["--private", "--files-from", str(stage / "1_Ergo.list"), str(ckpt), shm_ergo],
+        [str(stage / "links" / "Ergo"), node["tmp"]],
+    ]
+    mode = stat.S_IMODE(ckpt.stat().st_mode)
+    assert finalize == [{"path": tmp_ergo, "mode": mode, "resident": False},
+                        {"path": shm_ergo, "mode": mode, "resident": False}]
+    first, second = (c.nbytes / GB for c in plan.copies)
+    assert capsys.readouterr().err.splitlines() == [
+        f"Staging weights: {ckpt} -> {tmp_ergo} ({first:.1f} GB)",
+        f"Weight staging complete for {ckpt} -> {tmp_ergo} (2.5s).",
+        f"Staging weights: {ckpt} -> {shm_ergo} ({second:.1f} GB)",
+        f"Weight staging complete for {ckpt} -> {shm_ergo} (2.5s).",
+        f"Linking {len(plan.links[tmp_ergo])} shard(s) into {tmp_ergo}",
+        f"Weight staging complete for shard links in {tmp_ergo} (2.5s).",
+        "All weight staging complete.",
+    ]
+
+
+def test_streams_run_at_most_n_at_once_and_report_as_they_finish(tmp_path, node, capsys):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    cfg.stage_streams = 3
+    plan = plan_staging(cfg, node["mounts"])
+    procs, links, peak, code = _stage_in_streams(cfg, plan, tmp_path, durations=[30, 10, 20, 25, 5, 15])
+    assert code is None and peak == 3 and len(procs) == 6 and all(p.returncode == 0 for p in procs)
+    # A free stream is refilled at once, not when a whole wave is done.
+    assert [p.started for p in procs] == [0, 0, 0, 10, 20, 25]
+    # The parts are taken in turns from the two copies, so both dirs fill at once.
+    assert [p.args[-1] for p in procs] == [f"{node['tmp']}/Ergo", f"{node['shm']}/Ergo"] * 3
+    err = capsys.readouterr().err.splitlines()
+    finished = [line for line in err if line.startswith("Weight staging complete for ")]
+    assert len(finished) == 7  # six parts, then the shard links
+    # Reported in the order they finished: parts 1/3 to shm (t=10), 2/3 to tmp (20), ...
+    expected = [(1, 10, "shm"), (2, 20, "tmp"), (3, 5, "tmp"), (1, 30, "tmp"), (2, 25, "shm"), (3, 15, "shm")]
+    for line, (n, (part, secs, d)) in zip(finished, enumerate(expected, 1)):
+        label = f"{ckpt} -> {node[d]}/Ergo, part {part}/3"
+        assert line.startswith(f"Weight staging complete for {label} ({secs:.1f}s, ")
+        assert line.endswith(f" GB/s; {n}/6 done).")
+    total = sum(c.nbytes for c in plan.copies) / GB
+    assert f"Weight staging complete: {total:.1f} GB in 40.0s with 3 stream(s) ({total / 40:.2f} GB/s)." in err
+    assert err[-1] == "All weight staging complete."
+
+
+@pytest.mark.parametrize("dirs", [["tmp"], ["tmp", "shm"]])
+def test_each_part_lists_its_own_entries_once(tmp_path, node, dirs):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node[d] for d in dirs])
+    cfg.stage_streams = 4
+    plan = plan_staging(cfg, node["mounts"])
+    procs, _, _, code = _stage_in_streams(cfg, plan, tmp_path)
+    assert code is None and len(procs) == 4 * len(dirs)
+    listings = [p.args[p.args.index("--files-from") + 1] for p in procs]
+    assert len(set(listings)) == len(listings)  # one file per part
+    assert all(Path(f).parent == tmp_path / "run" / "stage" for f in listings)
+    for copy in plan.copies:
+        parts = [p for p in procs if p.args[-1] == copy.target]
+        assert all(p.args[-2] == str(ckpt) and _listed(p.args) for p in parts)  # never empty
+        assert sorted(e for p in parts for e in _listed(p.args)) == sorted(copy.entries)  # each entry once
+
+
+def test_links_are_staged_after_every_copy(tmp_path, node):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    cfg.stage_streams = 4
+    plan = plan_staging(cfg, node["mounts"])
+    procs, links, _, _ = _stage_in_streams(cfg, plan, tmp_path, durations=[40, 10, 10, 10, 10, 10, 10, 10])
+    (when, args, codes), (_, finalize, codes_then) = links
+    assert codes == [0] * 8 and when >= max(p.end for p in procs)
+    assert args == [str(tmp_path / "run" / "stage" / "links" / "Ergo"), node["tmp"]]
+    assert finalize[:7] == [*FINALIZE, launcher._FINALIZE] and codes_then == [0] * 8  # the modes, after the links
+
+
+def test_whole_tree_copy_is_one_stream_beside_the_split_ones(tmp_path, node):
+    tree, ckpt = make_hf_cache(tmp_path), make_ergo(tmp_path)
+    cfg = AegisConfig(hf_home=f"{node['tmp']}/hf_home", stage_dirs=[node["tmp"]], stage_streams=4, models=[
+        ModelConfig(model="openai/gpt-oss-20b", model_source=str(tree)),
+        ModelConfig(model="ergo", model_source=str(ckpt))])
+    plan = plan_staging(cfg, node["mounts"])
+    procs, _, peak, _ = _stage_in_streams(cfg, plan, tmp_path)
+    assert procs[0].args == [str(tree), f"{node['tmp']}/hf_home/hub"]  # whole, and in the first wave
+    assert [p.args[-1] for p in procs[1:]] == [f"{node['tmp']}/Ergo"] * 4 and peak == 4
+
+
+def test_failed_stream_stops_the_others_and_exits(tmp_path, node, capsys):
+    ckpt = make_ergo(tmp_path)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    cfg.stage_streams = 4
+    plan = plan_staging(cfg, node["mounts"])
+    procs, links, _, code = _stage_in_streams(cfg, plan, tmp_path, durations=[30, 5, 30, 30], codes=[0, 1])
+    assert code == 1
+    assert len(procs) == 4  # the other four parts never started
+    assert [p.terminated for p in procs] == [True, False, True, True]
+    assert all(p.returncode is not None for p in procs)  # none left running
+    assert links == []
+    err = capsys.readouterr().err
+    assert f"Weight staging failed for {ckpt} -> {node['shm']}/Ergo, part 1/4 (exit code 1 after 5.0s)." in err
+    assert "terminating 3 running broadcast(s); 4 not started." in err
+    assert "All weight staging complete." not in err
+
+
+def test_interrupt_stops_the_running_streams(tmp_path, node):
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    cfg.stage_streams = 2
+    plan = plan_staging(cfg, node["mounts"])
+    procs, links, _, code = _stage_in_streams(cfg, plan, tmp_path, interrupt_at=3)
+    assert code == "KeyboardInterrupt" and len(procs) == 2
+    assert all(p.terminated for p in procs) and links == []
+
+
+def test_streams_are_stopped_if_another_cannot_start(tmp_path, node):
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    cfg.stage_streams = 4
+    plan = plan_staging(cfg, node["mounts"])
+    procs, links, _, code = _stage_in_streams(cfg, plan, tmp_path, unstartable=2)
+    assert code == "BlockingIOError" and len(procs) == 2
+    assert all(p.terminated for p in procs) and links == []
+
+
+def test_every_concurrent_broadcast_has_its_own_label(tmp_path, node, capsys):
+    # A dir's plain and dereferenced copies share source and target, so their
+    # parts were labelled alike, and a failure could not say which one failed.
+    ckpt = _linked_checkpoint(tmp_path)
+    with open(tmp_path / "blobs" / "shard3", "wb") as f:
+        f.truncate(7_000_000)
+    (ckpt / "model-00003-of-00003.safetensors").symlink_to("../../blobs/shard3")
+    cfg = _ergo_config(ckpt, [node["tmp"]])
+    cfg.stage_streams = 2
+    plan = plan_staging(cfg, node["mounts"])
+    procs, _, _, code = _stage_in_streams(cfg, plan, tmp_path, codes=[0, 0, 0, 1])
+    assert code == 1 and len(procs) == 4
+    err = capsys.readouterr().err
+    labels = [line[len("Staging weights: "):].rsplit(" (", 1)[0]
+              for line in err.splitlines() if line.startswith(f"Staging weights: {ckpt}")]
+    assert len(labels) == len(set(labels)) == 4
+    assert f"Weight staging failed for {ckpt} -> {node['tmp']}/Ckpt, dereferenced, part 2/2 (exit code 1" in err
+
+
+def test_parts_of_a_resident_copy_skip_the_root_write(tmp_path, node):
+    import shutil as sh
+    source = Path(node["shm"]) / "Ergo"  # this node already holds the /dev/shm half
+    sh.move(str(make_ergo(tmp_path / "build")), str(source))
+    cfg = _ergo_config(source, [node["tmp"], node["shm"]])
+    cfg.stage_streams = 2
+    procs, links, _, code = _stage_in_streams(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
+    assert code is None and len(procs) == 4
+    assert [p.args[0] == "--no-root-write" for p in procs] == [p.args[-1] == str(source) for p in procs]
+    assert sum(p.args[0] == "--no-root-write" for p in procs) == 2
+    # ... and the finalize pass leaves the first node's copy, the source itself, as it is.
+    final = links[-1][1]
+    assert final[:7] == [*FINALIZE, launcher._FINALIZE]
+    assert {d["path"]: d["resident"] for d in json.loads(final[7])} == {f"{node['tmp']}/Ergo": False, str(source): True}
+
+
+def test_broadcast_that_ignores_sigterm_is_killed_after_the_grace_period():
+    clock = _Clock()
+    polite, stubborn = _Bcast(clock, [], 100), _Bcast(clock, [], 100, stubborn=True)
+    with patch.object(launcher.time, "monotonic", clock.monotonic):
+        launcher._stop_broadcasts([polite, stubborn])
+    assert polite.terminated and not polite.killed and polite.returncode == -15
+    assert stubborn.terminated and stubborn.killed and stubborn.returncode == -9
+    assert stubborn.killed_at == launcher._STOP_GRACE
+
+
+def test_a_second_interrupt_kills_what_is_left():
+    clock = _Clock()
+    interrupted, stubborn = _Bcast(clock, [], 100, stubborn=True), _Bcast(clock, [], 100, stubborn=True)
+
+    def wait(timeout=None):  # Ctrl-C again while Aegis waits for the first one
+        raise KeyboardInterrupt
+    interrupted.wait = wait
+    with patch.object(launcher.time, "monotonic", clock.monotonic), pytest.raises(KeyboardInterrupt):
+        launcher._stop_broadcasts([interrupted, stubborn])
+    assert interrupted.killed and stubborn.killed and clock.now == 0
+
+
+def test_listed_copies_give_their_dirs_the_source_mode(tmp_path, node):
+    # Copilot review on PR #8 (P1): a listed archive holds a dir's entries, not
+    # the dir, so bcast created the target 0777 less the umask, and a 0700
+    # checkpoint was staged readable by everyone. A whole-tree copy keeps 0700.
+    # The final links broadcast also gave the served dir its tree's mode.
+    ckpt = make_ergo(tmp_path)
+    ckpt.chmod(0o700)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    finalize = []
+    primary, secondary, links = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path, finalize)
+    assert primary[0] == secondary[0] == "--private" and "--private" not in links
+    assert stat.S_IMODE(os.stat(links[0]).st_mode) == 0o700  # the served dir stays private until the end
+    assert [d["mode"] for d in finalize] == [0o700, 0o700]
+    cfg = _ergo_config(ckpt, [node["tmp"]])
+    cfg.stage_streams = 4  # one stage dir, split: listed too
+    procs, links, _, _ = _stage_in_streams(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
+    assert len(procs) == 4 and all(p.args[0] == "--private" for p in procs)
+    ((_, final, _),) = links
+    assert json.loads(final[7]) == [{"path": f"{node['tmp']}/Ergo", "mode": 0o700, "resident": False}]
+    cfg.stage_streams = 1  # copied whole: tar keeps the mode itself, and there is nothing to finish
+    finalize = []
+    (whole,) = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path, finalize)
+    assert whole == [str(ckpt), node["tmp"]] and finalize == []
+
+
+def test_ram_check_counts_the_concurrent_broadcast_buffers(tmp_path, node):
+    # Copilot review on PR #8 (P2): the RAM check counted the staged data but
+    # not the 1 GiB buffer each running broadcast holds on every node.
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    in_ram = sum(plan_staging(cfg, node["mounts"]).usage.values())
+    meminfo = tmp_path / "meminfo_tight"  # 5 GB beyond the data and the headroom: 4 buffers fit, 8 do not
+    meminfo.write_text(f"MemAvailable: {(in_ram + 205 * GB) // 1024} kB\n")
+    cfg.stage_streams = 4
+    summary = check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], str(meminfo))
+    assert summary[-1].endswith("; 4 broadcast buffer(s) take 4.3 GB more while staging")
+    cfg.stage_streams = 8
+    with pytest.raises(StagingError, match=r"8 concurrent broadcast\(s\) hold 8\.6 GB of buffers .*"
+                                           r"leave 196\.\d GB .* below ram_headroom_gb \(200 GB\)") as err:
+        check_capacity(plan_staging(cfg, node["mounts"]), cfg, node["mounts"], str(meminfo))
+    assert "lower stage_streams" in str(err.value)
+
+
+def test_the_buffer_counted_is_the_one_bcast_allocates():
+    from tests.helpers import REPO_ROOT
+    source = (REPO_ROOT / "tools" / "bcast.c").read_text()
+    shift = int(re.search(r"#define BUFFER_SIZE \(1L << (\d+)\)", source).group(1))
+    assert staging.BCAST_BUFFER == 1 << shift
+
+
+def test_a_read_only_checkpoint_gets_its_mode_after_every_writer(tmp_path, node):
+    # Copilot review on PR #8 (P1): a listed copy got the source's mode before
+    # tar ran, and the links tree before its links were made, so a readable
+    # 0555 checkpoint could not be staged. Now listed copies fill private dirs
+    # (bcast --private) and one pass on every node sets the final modes after
+    # all the copies and the links.
+    ckpt = make_ergo(tmp_path)
+    ckpt.chmod(0o555)
+    try:
+        cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+        cfg.endpoints_file = str(tmp_path / "run" / "aegis_endpoints.txt")
+        calls = []
+        run = lambda cmd, env: calls.append(cmd) or MagicMock(returncode=0)  # noqa: E731
+        with patch.object(launcher, "_ensure_bcast", return_value=Path("/x/bcast")), \
+             patch.object(launcher.subprocess, "run", side_effect=run):
+            launcher.stage_weights(cfg, plan_staging(cfg, node["mounts"]))
+        *copies, links, finalize = calls
+        assert [c[6] for c in copies] == ["--private", "--private"] and "--private" not in links
+        tree = Path(links[6])
+        assert stat.S_IMODE(tree.stat().st_mode) == 0o700 and len(os.listdir(tree)) == 32
+        assert finalize[:7] == ["mpiexec", "-ppn", "1", sys.executable, "-I", "-c", launcher._FINALIZE]
+        assert json.loads(finalize[7]) == [
+            {"path": f"{node['tmp']}/Ergo", "mode": 0o555, "resident": False},
+            {"path": f"{node['shm']}/Ergo", "mode": 0o555, "resident": False},
+        ]
+    finally:
+        ckpt.chmod(0o755)
+
+
+def test_links_leave_a_resident_served_dir_on_the_first_node(tmp_path, node):
+    # The first node already holds the served dir as the source itself, every
+    # shard included. Extracting the links there replaced the source's shards
+    # with links into the other stage dir, and gave the dir the links tree's mode.
+    import shutil as sh
+    source = Path(node["tmp"]) / "Ergo"
+    sh.move(str(make_ergo(tmp_path / "build")), str(source))
+    node["used"][node["tmp"]] = 626 * GB  # the source fills /tmp here, so shards spill to /dev/shm
+    cfg = _ergo_config(source, [node["tmp"], node["shm"]])
+    plan = plan_staging(cfg, node["mounts"])
+    assert plan.links[str(source)]
+    *_, links = _stage(cfg, plan, tmp_path)
+    assert links == ["--no-root-write", str(tmp_path / "run" / "stage" / "links" / "Ergo"), node["tmp"]]
+
+
+LE_POOLS = "start failed on x4204c4s1b0n0: CXI alloc failed on cxi0: no LE pools available\n"
+
+
+@pytest.mark.parametrize("output,hinted", [(LE_POOLS, True), ("tar: model-00007: Cannot open\n", False)])
+def test_a_failed_stream_shows_its_output_and_names_nic_exhaustion(tmp_path, node, capsys, output, hinted):
+    # Aurora job 9159963: with 16 streams, starting them failed on a node with
+    # "CXI alloc failed ... no LE pools available": 16 mpiexec applications at
+    # once used up the Slingshot NICs' resources. Each stream's output now goes
+    # to a log and is shown when it ends; that error adds a hint.
+    cfg = _ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]])
+    cfg.stage_streams = 16
+    plan = plan_staging(cfg, node["mounts"])
+    ok = "bcast: Transferred 18.10 GiB in 30.00 seconds (0.60 GiB/s)\n"
+    procs, _, _, code = _stage_in_streams(cfg, plan, tmp_path, durations=[30, 0.5], codes=[0, 127],
+                                          outputs=[ok, output])
+    assert code == 1 and all(p.logged for p in procs)
+    err = capsys.readouterr().err
+    failed = err.index("Weight staging failed for")
+    assert f"    {output.strip()}" in err[failed:]  # the failed stream's output, under its line
+    assert ("lower stage_streams" in err) == hinted
+    log = tmp_path / "run" / "stage" / "1_Ergo.log"
+    assert log.read_text() == output  # kept for a look later
