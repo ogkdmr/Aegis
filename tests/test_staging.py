@@ -569,3 +569,72 @@ def test_symlinked_single_file_source_is_copied_through_the_link(tmp_path, node)
     assert copy.dereference and copy.entries is None and copy.nbytes == 4_000_000
     (args,) = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
     assert args == ["--dereference", str(link), f"{node['tmp']}/hf_home/hub"]
+
+
+# -- concurrent streams (stage_streams) -------------------------------------------
+
+def test_listed_copies_split_into_balanced_parts(tmp_path, node):
+    ckpt = make_ergo(tmp_path)
+    plan = plan_staging(_ergo_config(ckpt, [node["tmp"], node["shm"]]), node["mounts"])
+    for copy in plan.copies:
+        parts = staging.split_copy(copy, 4)
+        assert len(parts) == 4 and all(p.entries for p in parts)
+        assert sorted(e for p in parts for e in p.entries) == sorted(copy.entries)  # each entry once
+        assert sum(p.nbytes for p in parts) == copy.nbytes
+        for p in parts:
+            assert p.nbytes == sum(staging.entry_bytes(ckpt / e) for e in p.entries)
+            assert (p.source, p.target, p.no_root_write, p.dereference) == \
+                   (copy.source, copy.target, copy.no_root_write, copy.dereference)
+        # Within one 9.7 GB shard of each other (77.7 to 80.9 GB of a 312 GB half).
+        assert max(p.nbytes for p in parts) - min(p.nbytes for p in parts) < 9.7 * GB
+
+
+def test_split_never_makes_an_empty_part(tmp_path):
+    # Links are sent as links and weigh nothing: placed by bytes alone they
+    # would pile onto one part and leave others empty.
+    src = tmp_path / "ckpt"
+    src.mkdir()
+    (src / "model.safetensors").write_bytes(b"x" * 1000)
+    for name in ("a.json", "b.json", "c.json"):
+        (src / name).symlink_to("model.safetensors")
+    copy = staging.Copy(src, "/tmp/ckpt", 1000, entries=sorted(os.listdir(src)))
+    parts = staging.split_copy(copy, 8)  # more streams than entries
+    assert sorted(p.entries for p in parts) == [["a.json"], ["b.json"], ["c.json"], ["model.safetensors"]]
+    assert sorted(p.nbytes for p in parts) == [0, 0, 0, 1000]
+
+
+def test_whole_tree_copies_and_one_stream_are_not_split(tmp_path, node):
+    tree = make_hf_cache(tmp_path)
+    cfg = AegisConfig(hf_home=f"{node['tmp']}/hf_home", stage_streams=4,
+                      models=[ModelConfig(model="openai/gpt-oss-20b", model_source=str(tree))])
+    (copy,) = plan_staging(cfg, node["mounts"]).copies
+    assert copy.entries is None and staging.split_copy(copy, 4) == [copy]
+    listed = plan_staging(_ergo_config(make_ergo(tmp_path), [node["tmp"], node["shm"]]), node["mounts"]).copies[0]
+    assert staging.split_copy(listed, 1) == [listed]
+
+
+def test_dereferenced_entries_are_split_by_their_targets(tmp_path, node):
+    ckpt = _linked_checkpoint(tmp_path)  # model-00002 links to a 5 MB blob outside the checkpoint
+    with open(tmp_path / "blobs" / "shard3", "wb") as f:
+        f.truncate(7_000_000)
+    (ckpt / "model-00003-of-00003.safetensors").symlink_to("../../blobs/shard3")
+    plan = plan_staging(_ergo_config(ckpt, [node["tmp"]]), node["mounts"])
+    deref = next(c for c in plan.copies if c.dereference)
+    parts = staging.split_copy(deref, 2)
+    assert sorted((p.entries, p.nbytes) for p in parts) == [
+        (["model-00002-of-00002.safetensors"], 5_000_000), (["model-00003-of-00003.safetensors"], 7_000_000)]
+    assert all(p.dereference for p in parts)
+
+
+def test_one_stage_dir_is_listed_when_several_streams_can_split_it(tmp_path, node):
+    # Copied whole, a checkpoint for a single stage dir would be one stream
+    # however many were allowed; listed, it splits like a multi-dir copy.
+    ckpt = make_ergo(tmp_path)
+    whole = plan_staging(_ergo_config(ckpt, [node["tmp"]]), node["mounts"])
+    cfg = _ergo_config(ckpt, [node["tmp"]])
+    cfg.stage_streams = 4
+    listed = plan_staging(cfg, node["mounts"])
+    (copy,) = listed.copies
+    assert (copy.target, copy.entries) == (f"{node['tmp']}/Ergo", sorted(os.listdir(ckpt)))
+    assert copy.nbytes == whole.copies[0].nbytes and listed.usage == whole.usage and listed.links == {}
+    assert len(staging.split_copy(copy, 4)) == 4

@@ -18,7 +18,7 @@ import shutil
 import stat
 import sys
 import tarfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
@@ -128,6 +128,34 @@ def tree_bytes(path: str | Path, follow: bool = False) -> int:
         return total
     except FileNotFoundError as exc:
         raise StagingError(f"{path}: broken symlink or missing file: {exc.filename}") from exc
+
+
+def entry_bytes(entry: Path, dereference: bool = False) -> int:
+    """Bytes tar sends for one listed entry of a copy: a symlink is sent as
+    a link (nothing), unless dereferenced, when its target counts."""
+    if dereference:
+        return tree_bytes(entry, follow=True)
+    return 0 if entry.is_symlink() else tree_bytes(entry)
+
+
+def split_copy(copy: Copy, parts: int) -> list[Copy]:
+    """Split a copy of listed entries into up to `parts` copies of about
+    equal size, to broadcast at once.
+
+    Entries go largest first to the part with the fewest bytes so far (then
+    the fewest entries, so that no part is empty). A whole-tree copy
+    (entries None) is one stream and is returned as it is.
+    """
+    if copy.entries is None or parts < 2 or len(copy.entries) < 2:
+        return [copy]
+    sizes = {name: entry_bytes(copy.source / name, copy.dereference) for name in copy.entries}
+    groups: list[list[str]] = [[] for _ in range(min(parts, len(copy.entries)))]
+    totals = [0] * len(groups)
+    for name in sorted(copy.entries, key=lambda n: (-sizes[n], n)):
+        i = min(range(len(groups)), key=lambda i: (totals[i], len(groups[i])))
+        groups[i].append(name)
+        totals[i] += sizes[name]
+    return [replace(copy, nbytes=total, entries=sorted(group)) for group, total in zip(groups, totals)]
 
 
 def _within(root: Path, path: str) -> bool:
@@ -311,7 +339,10 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
         # Top-level entries that are, or hold, symlinks to outside the source
         # are copied through those links; in-tree links stay links.
         external = {e.name for e in source.iterdir() if _links_outside(e, source)} if plain else set()
-        if not plain or (len(stage_dirs) == 1 and not external):
+        # A plain checkpoint for one stage dir, with nothing to dereference, is
+        # copied whole; with several streams its entries are listed, so that
+        # the launcher can split them over the streams.
+        if not plain or (len(stage_dirs) == 1 and not external and config.stage_streams == 1):
             copy = _whole_copy(source, target)
             plan.copies.append(copy)
             # The first node, where this check runs, already holds a no_root_write copy.
@@ -322,8 +353,7 @@ def plan_staging(config: AegisConfig, mounts: Optional[dict[str, str]] = None) -
 
         # Dereferenced entries count their targets; in-tree links are sent as
         # links, so they count nothing.
-        sizes = {e.name: tree_bytes(e, follow=True) if e.name in external
-                 else 0 if e.is_symlink() else tree_bytes(e) for e in source.iterdir()}
+        sizes = {e.name: entry_bytes(e, e.name in external) for e in source.iterdir()}
         shards = [n for n in sizes if n.endswith(SHARD_SUFFIX) and (source / n).is_file()
                   and (n in external or not (source / n).is_symlink())]
         # A stage dir may already hold the source (e.g. a download into it): the
