@@ -56,6 +56,8 @@ aegis launch --config config.yaml
 
 All config values can be overridden via CLI flags. CLI flags take precedence over the config file.
 
+Model-level flags (`--model`, `--instances`, `--tensor-parallel-size`, `--pipeline-parallel-size`, `--model-source`, `--download-weights`, `--extra-vllm-args`) replace those settings of the config's model entry, e.g. `--config configs/ergo.yaml --pipeline-parallel-size 6` turns the one-node Ergo instance into a two-node one. With several models in the config they are rejected, since one value cannot fit every model; set them per entry in the `models` list instead.
+
 ```bash
 aegis submit \
     --model meta-llama/Llama-3.3-70B-Instruct \

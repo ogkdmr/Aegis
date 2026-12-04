@@ -280,13 +280,34 @@ def load_config(path: str | Path) -> AegisConfig:
 
 
 def merge_cli_args(config: AegisConfig, args) -> AegisConfig:
-    """Overlay CLI arguments onto an existing config. CLI values take precedence."""
+    """Overlay CLI arguments onto an existing config. CLI values take precedence.
+
+    Model-level flags (--model, --instances, --tensor-parallel-size,
+    --pipeline-parallel-size, --model-source, --download-weights,
+    --extra-vllm-args) also replace those settings of the config's model
+    entry. With several models they would be ambiguous (one --model-source
+    cannot fit every model), so they are rejected there.
+    """
     for f in fields(AegisConfig):
         if f.name == "models":
             continue
         cli_val = getattr(args, f.name, None)
         if cli_val is not None:
             setattr(config, f.name, cli_val)
+    overrides = {
+        name: getattr(args, name) for name in sorted(_MODEL_FIELDS)
+        if getattr(args, name, None) is not None
+    }
+    if overrides and config.models:
+        if len(config.models) > 1:
+            flags = ", ".join("--" + name.replace("_", "-") for name in overrides)
+            verb = "applies" if len(overrides) == 1 else "apply"
+            raise ValueError(
+                f"{flags} {verb} to a single model, but the config lists "
+                f"{len(config.models)}; set it on each entry of its models list instead"
+            )
+        for name, value in overrides.items():
+            setattr(config.models[0], name, value)
     return config
 
 

@@ -1,0 +1,56 @@
+"""Model-level CLI flags must reach the model entries of a loaded config."""
+from unittest.mock import patch
+
+import pytest
+import yaml
+
+from aegis import cli
+
+from tests.helpers import REPO_ROOT
+
+
+def _submit_dry_run(tmp_path, monkeypatch, capsys, *argv) -> str:
+    monkeypatch.chdir(tmp_path)
+    with patch.object(cli, "_check_gated_models"):
+        cli.main(["submit", "--dry-run", *argv])
+    return capsys.readouterr().out
+
+
+def _embedded_models(script: str) -> list[dict]:
+    body = script.split("<< 'AEGIS_CONFIG_EOF'\n", 1)[1].split("AEGIS_CONFIG_EOF", 1)[0]
+    return yaml.safe_load(body)["models"]
+
+
+def test_pipeline_parallel_override_resizes_a_loaded_config(tmp_path, monkeypatch, capsys):
+    # Copilot review on PR #7: `--config configs/ergo.yaml --pipeline-parallel-size 6`
+    # still asked for one node and rendered PP=3.
+    script = _submit_dry_run(tmp_path, monkeypatch, capsys, "--config", str(REPO_ROOT / "configs" / "ergo.yaml"),
+                             "--pipeline-parallel-size", "6")
+    assert "#PBS -l select=2\n" in script
+    assert _embedded_models(script)[0]["pipeline_parallel_size"] == 6
+
+
+def test_model_overrides_apply_to_the_single_entry(tmp_path, monkeypatch, capsys):
+    script = _submit_dry_run(tmp_path, monkeypatch, capsys, "--config", str(REPO_ROOT / "configs" / "gpt_oss_module.yaml"),
+                             "--instances", "6", "--tensor-parallel-size", "2",
+                             "--extra-vllm-args=--max-model-len=8192")
+    (model,) = _embedded_models(script)
+    assert (model["instances"], model["tensor_parallel_size"]) == (6, 2)
+    assert model["extra_vllm_args"] == ["--max-model-len=8192"]  # replaces the config's list
+    assert "#PBS -l select=1\n" in script  # 6 x 2 tiles fit one node
+
+
+def test_model_overrides_are_rejected_for_several_models(tmp_path, monkeypatch, capsys):
+    cfg = tmp_path / "two.yaml"
+    cfg.write_text("account: A\nmodels:\n  - model: a\n  - model: b\n")
+    with pytest.raises(SystemExit) as exit_:
+        _submit_dry_run(tmp_path, monkeypatch, capsys, "--config", str(cfg), "--instances", "2")
+    assert exit_.value.code == 1
+    assert "--instances applies to a single model, but the config lists 2" in capsys.readouterr().err
+
+
+def test_global_flags_still_work_with_several_models(tmp_path, monkeypatch, capsys):
+    cfg = tmp_path / "two.yaml"
+    cfg.write_text("account: A\nmodels:\n  - model: a\n  - model: b\n")
+    script = _submit_dry_run(tmp_path, monkeypatch, capsys, "--config", str(cfg), "--walltime", "00:20:00")
+    assert "#PBS -l walltime=00:20:00\n" in script
