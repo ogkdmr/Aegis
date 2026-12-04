@@ -235,3 +235,50 @@ def test_pbs_script_resolves_relative_overrides_where_the_job_was_submitted(tmp_
     sweep_call = next(c for c in calls if any(a.endswith("stage_sweep.py") for a in c))
     config = sweep_call[sweep_call.index("--config") + 1]
     assert config == str(submit / "configs" / "x.yaml")
+
+
+def _sweep_main(sweep, monkeypatch, tmp_path, config):
+    """sweep.main() on *config* with the real planner, up to staging, which must not happen."""
+    monkeypatch.setattr(sweep, "load_config", lambda path: config)
+    monkeypatch.setattr(sweep, "check_capacity", lambda plan, c: [])
+    monkeypatch.setattr(sweep, "require_fresh", lambda *a: None, raising=False)
+    monkeypatch.setattr(sweep, "stage_weights", lambda c, plan: pytest.fail("staged"))
+    monkeypatch.setattr(sys, "argv", ["stage_sweep.py", "--config", "c.yaml", "--streams", "2",
+                                      "--out", str(tmp_path / "out" / "sweep.jsonl")])
+    with pytest.raises(SystemExit) as exit_:
+        sweep.main()
+    return str(exit_.value.code)
+
+
+def _checkpoint(root: Path) -> Path:
+    ckpt = root / "Ckpt"
+    ckpt.mkdir(parents=True)
+    (ckpt / "config.json").write_text("{}")
+    (ckpt / "model-00001-of-00002.safetensors").write_text("w1")
+    return ckpt
+
+
+def test_a_model_served_in_place_from_a_target_is_protected(sweep, tmp_path, monkeypatch):
+    # Copilot review on PR #8 (P1): only the staged copies' sources were
+    # protected, so an unstaged model served from /tmp/Ckpt lost it to cleanup.
+    from aegis.config import ModelConfig
+    node_tmp = tmp_path / "node_tmp"
+    in_place = _checkpoint(node_tmp)  # served from where the sweep would stage another copy
+    cfg = AegisConfig(stage_dirs=[str(node_tmp)], models=[
+        ModelConfig(model="a", model_source=str(_checkpoint(tmp_path / "lus"))),
+        ModelConfig(model="b", model_source=str(in_place), stage_weights=False)])
+    assert "source" in _sweep_main(sweep, monkeypatch, tmp_path, cfg)
+
+
+def test_what_a_dereferenced_copy_reads_is_protected(sweep, tmp_path, monkeypatch):
+    # Copilot review on PR #8 (P1): a shard linked to a file inside a target
+    # is read through the link, then deleted with the target by cleanup.
+    from aegis.config import ModelConfig
+    node_tmp = tmp_path / "node_tmp"
+    (node_tmp / "Ckpt").mkdir(parents=True)
+    original = node_tmp / "Ckpt" / "original.bin"
+    original.write_text("the only copy")
+    ckpt = _checkpoint(tmp_path / "lus")
+    (ckpt / "model-00002-of-00002.safetensors").symlink_to(original)
+    cfg = AegisConfig(stage_dirs=[str(node_tmp)], models=[ModelConfig(model="a", model_source=str(ckpt))])
+    assert "original.bin" in _sweep_main(sweep, monkeypatch, tmp_path, cfg)

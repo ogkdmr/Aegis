@@ -36,7 +36,8 @@ from pathlib import Path
 
 from aegis.config import load_config
 from aegis.launcher import stage_weights
-from aegis.staging import GB, StagePlan, StagingError, check_capacity, plan_staging
+from aegis.config import AegisConfig
+from aegis.staging import GB, StagePlan, StagingError, check_capacity, plan_staging, source_path
 
 
 def cached_gb(meminfo: str = "/proc/meminfo") -> float:
@@ -106,8 +107,10 @@ def refusals(paths: list[str], roots: list[str], sources: list[str]) -> list[str
     Everything is resolved on the node that deletes, so a symlinked parent
     (e.g. hf_home/hub linked to a shared filesystem) cannot lead outside: what
     is deleted must lie strictly inside a resolved root. It also must not be,
-    hold or lie inside a copy's source, resolved or as named. A source already
-    in a stage dir (e.g. /tmp/Ergo with stage_dirs [/tmp]) is its own target.
+    hold or lie inside any of *sources*, resolved or as named: the models'
+    sources and what they read through links (protected_paths()). A source
+    already in a stage dir (e.g. /tmp/Ergo with stage_dirs [/tmp]) is its own
+    target.
     """
     real_roots = [os.path.realpath(r) for r in roots]
     keep = sorted({os.path.realpath(s) for s in sources} | {d for d in map(_as_deleted, sources) if d})
@@ -119,14 +122,44 @@ def refusals(paths: list[str], roots: list[str], sources: list[str]) -> list[str
             continue
         held = [s for s in keep if _within(victim, s) or _within(s, victim)]
         if held:
-            problems.append(f"refusing to delete {p}: it is, holds or lies inside the source {held[0]}")
+            problems.append(f"refusing to delete {p}: it is, holds or lies inside {held[0]}, "
+                            "a model's source or a file one reads through a link")
     return problems
 
 
-def staged_paths(plan: StagePlan, roots: list[str]) -> list[str]:
-    """The plan's targets and served dirs, checked on this node by refusals()."""
+def _link_targets(top: Path) -> set[str]:
+    """Where the symlinks at and under *top* resolve, through linked dirs too,
+    as tar --dereference reads them; each dir is walked once."""
+    found = {os.path.realpath(top)} if top.is_symlink() else set()
+    seen = set()
+    for root, dirs, names in os.walk(top, followlinks=True):
+        st = os.stat(root)
+        if (st.st_dev, st.st_ino) in seen:
+            dirs[:] = []
+            continue
+        seen.add((st.st_dev, st.st_ino))
+        found |= {os.path.realpath(p) for p in (os.path.join(root, n) for n in dirs + names) if os.path.islink(p)}
+    return found
+
+
+def protected_paths(config: AegisConfig, plan: StagePlan) -> list[str]:
+    """What a sweep must never delete: every configured model's source, staged
+    or served in place, and whatever a --dereference copy reads through a link
+    (e.g. a shard linked to a file in a stage dir)."""
+    keep = {str(source_path(m)) for m in config.models if m.model_source}
+    keep |= {str(c.source) for c in plan.copies}
+    for c in plan.copies:
+        if c.dereference:
+            for top in [c.source / e for e in c.entries] if c.entries is not None else [c.source]:
+                keep |= _link_targets(top)
+    return sorted(keep)
+
+
+def staged_paths(plan: StagePlan, roots: list[str], protected: list[str] = ()) -> list[str]:
+    """The plan's targets and served dirs, checked on this node by refusals()
+    against the copies' sources and *protected* (see protected_paths())."""
     paths = sorted({c.target for c in plan.copies} | set(plan.links))
-    problems = refusals(paths, roots, [str(c.source) for c in plan.copies])
+    problems = refusals(paths, roots, sorted({str(c.source) for c in plan.copies} | set(protected)))
     if problems:
         raise SystemExit("\n".join(problems))
     return paths
@@ -185,7 +218,8 @@ def main() -> int | None:
             raise SystemExit("nothing to stage: are the weights already in place?")
         print(f"Staging plan (per node, stage_streams={n}):", *(f"  {line}" for line in summary),
               sep="\n", flush=True)
-        paths = staged_paths(plan, roots)
+        protected = protected_paths(config, plan)
+        paths = staged_paths(plan, roots, protected)
         files = source_files(plan)
         before = cached_gb()
         evict(files)
@@ -202,7 +236,7 @@ def main() -> int | None:
         if a.out:
             Path(a.out).write_text("".join(json.dumps(r) + "\n" for r in rows))
         if not (a.keep_last and i == len(streams) - 1):
-            clean(paths, roots, [str(c.source) for c in plan.copies])
+            clean(paths, roots, protected)
     best = min(rows, key=lambda r: r["seconds"])
     print(f"SWEEP best: stage_streams={best['streams']} ({best['seconds']} s, {best['GBps']} GB/s)", flush=True)
 
