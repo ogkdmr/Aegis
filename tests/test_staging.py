@@ -840,6 +840,25 @@ def test_interrupt_stops_the_running_streams(tmp_path, node):
     assert all(p.terminated for p in procs) and links == []
 
 
+def test_every_concurrent_broadcast_has_its_own_label(tmp_path, node, capsys):
+    # A dir's plain and dereferenced copies share source and target, so their
+    # parts were labelled alike, and a failure could not say which one failed.
+    ckpt = _linked_checkpoint(tmp_path)
+    with open(tmp_path / "blobs" / "shard3", "wb") as f:
+        f.truncate(7_000_000)
+    (ckpt / "model-00003-of-00003.safetensors").symlink_to("../../blobs/shard3")
+    cfg = _ergo_config(ckpt, [node["tmp"]])
+    cfg.stage_streams = 2
+    plan = plan_staging(cfg, node["mounts"])
+    procs, _, _, code = _stage_in_streams(cfg, plan, tmp_path, codes=[0, 0, 0, 1])
+    assert code == 1 and len(procs) == 4
+    err = capsys.readouterr().err
+    labels = [line[len("Staging weights: "):].rsplit(" (", 1)[0]
+              for line in err.splitlines() if line.startswith(f"Staging weights: {ckpt}")]
+    assert len(labels) == len(set(labels)) == 4
+    assert f"Weight staging failed for {ckpt} -> {node['tmp']}/Ckpt, dereferenced, part 2/2 (exit code 1" in err
+
+
 def test_broadcast_that_ignores_sigterm_is_killed():
     clock = _Clock()
     polite, stubborn = _Bcast(clock, [], 100), _Bcast(clock, [], 100, stubborn=True)

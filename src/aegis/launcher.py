@@ -314,7 +314,13 @@ def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float |
              for j in range(max(map(len, splits))) for parts in splits if j < len(parts)]
     jobs = []
     for i, (copy, part, nparts) in enumerate(order):
-        label = f"{copy.source} -> {copy.target}" + (f", part {part}/{nparts}" if nparts > 1 else "")
+        # With several streams each broadcast gets its own label, so that a
+        # failure names it: a dir's plain and dereferenced copies share a target.
+        label = f"{copy.source} -> {copy.target}"
+        if streams > 1 and copy.dereference:
+            label += ", dereferenced"
+        if nparts > 1:
+            label += f", part {part}/{nparts}"
         args = ["--no-root-write"] if copy.no_root_write else []
         if copy.dereference:
             args.append("--dereference")
