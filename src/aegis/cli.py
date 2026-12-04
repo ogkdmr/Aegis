@@ -11,7 +11,14 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .config import AegisConfig, load_config, merge_cli_args, validate_config, _normalize_models
+from .config import (
+    AegisConfig,
+    load_config,
+    merge_cli_args,
+    stage_streams_warning,
+    validate_config,
+    _normalize_models,
+)
 from .launcher import (
     download_missing_weights,
     launch_instances,
@@ -116,6 +123,9 @@ def _build_config(args) -> AegisConfig:
     except ValueError as exc:
         print(f"Error: invalid configuration: {exc}", file=sys.stderr)
         sys.exit(1)
+    warning = stage_streams_warning(config)
+    if warning:
+        print(f"Warning: {warning}", file=sys.stderr)
     return config
 
 
