@@ -54,3 +54,16 @@ def test_global_flags_still_work_with_several_models(tmp_path, monkeypatch, caps
     cfg.write_text("account: A\nmodels:\n  - model: a\n  - model: b\n")
     script = _submit_dry_run(tmp_path, monkeypatch, capsys, "--config", str(cfg), "--walltime", "00:20:00")
     assert "#PBS -l walltime=00:20:00\n" in script
+
+
+def test_cli_startup_timeout_wins_over_a_top_level_one(tmp_path, monkeypatch, capsys):
+    # Copilot review on PR #7: a single-model YAML copied its top-level
+    # startup_timeout into the model entry, whose value the launch prefers,
+    # so --startup-timeout changed only the unused global.
+    cfg = tmp_path / "one.yaml"
+    cfg.write_text("account: A\nmodel: org/m\nstartup_timeout: 600\n")
+    script = _submit_dry_run(tmp_path, monkeypatch, capsys, "--config", str(cfg), "--startup-timeout", "1800")
+    body = script.split("<< 'AEGIS_CONFIG_EOF'\n", 1)[1].split("AEGIS_CONFIG_EOF", 1)[0]
+    embedded = yaml.safe_load(body)
+    assert embedded["startup_timeout"] == 1800
+    assert "startup_timeout" not in embedded["models"][0]

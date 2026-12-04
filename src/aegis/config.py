@@ -252,13 +252,16 @@ def load_config(path: str | Path) -> AegisConfig:
 
     model_keys = {f.name for f in fields(ModelConfig)}
     global_keys = {f.name for f in fields(AegisConfig)} - {"models"}
+    # Model settings that can sit at the top level. startup_timeout there is
+    # the global value (which --startup-timeout overrides), not the model's.
+    top_model_keys = model_keys - {"startup_timeout"}
 
     raw_models = data.pop("models", None)
     if not raw_models and data.get("model"):
         # Single-model config: the per-model settings live at the top level.
-        raw_models = [{k: v for k, v in data.items() if k in model_keys}]
+        raw_models = [{k: v for k, v in data.items() if k in top_model_keys}]
     elif raw_models:
-        ignored = sorted(k for k in data if k in model_keys)
+        ignored = sorted(k for k in data if k in top_model_keys)
         if ignored:
             print(
                 f"Warning: ignoring top-level model setting(s) in {path} because it has a "
