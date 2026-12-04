@@ -219,16 +219,23 @@ def _gbps(nbytes: int, seconds: float) -> str:
 
 
 def _stop_broadcasts(procs: list[subprocess.Popen]) -> None:
-    """Terminate the broadcasts still running; kill any that outlive _STOP_GRACE."""
+    """Terminate the broadcasts still running, and kill any that outlive
+    _STOP_GRACE, or all that are left if another interrupt cuts the wait short."""
     for proc in procs:
         if proc.poll() is None:
             proc.terminate()
     deadline = time.monotonic() + _STOP_GRACE
-    for proc in procs:
-        try:
-            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
+    try:
+        for proc in procs:
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        left = [proc for proc in procs if proc.poll() is None]
+        for proc in left:  # all of them before waiting on any
             proc.kill()
+        for proc in left:
             proc.wait()
 
 

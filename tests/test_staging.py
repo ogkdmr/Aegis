@@ -661,7 +661,7 @@ class _Bcast:
     def __init__(self, clock, args, duration, code=0, stubborn=False):
         self.clock, self.args, self.code, self.stubborn = clock, args, code, stubborn
         self.started, self.end = clock.now, clock.now + duration
-        self.returncode = None
+        self.returncode = self.killed_at = None
         self.terminated = self.killed = False
 
     def poll(self):
@@ -675,9 +675,11 @@ class _Bcast:
             self.returncode = -15
 
     def kill(self):
-        self.killed, self.returncode = True, -9
+        self.killed, self.killed_at, self.returncode = True, self.clock.now, -9
 
     def wait(self, timeout=None):
+        if self.poll() is None and timeout:
+            self.clock.now = min(self.end, self.clock.now + timeout)  # blocks up to timeout
         if self.poll() is None:
             raise subprocess.TimeoutExpired("mpiexec", timeout)
         return self.returncode
@@ -859,10 +861,23 @@ def test_every_concurrent_broadcast_has_its_own_label(tmp_path, node, capsys):
     assert f"Weight staging failed for {ckpt} -> {node['tmp']}/Ckpt, dereferenced, part 2/2 (exit code 1" in err
 
 
-def test_broadcast_that_ignores_sigterm_is_killed():
+def test_broadcast_that_ignores_sigterm_is_killed_after_the_grace_period():
     clock = _Clock()
     polite, stubborn = _Bcast(clock, [], 100), _Bcast(clock, [], 100, stubborn=True)
     with patch.object(launcher.time, "monotonic", clock.monotonic):
         launcher._stop_broadcasts([polite, stubborn])
     assert polite.terminated and not polite.killed and polite.returncode == -15
     assert stubborn.terminated and stubborn.killed and stubborn.returncode == -9
+    assert stubborn.killed_at == launcher._STOP_GRACE
+
+
+def test_a_second_interrupt_kills_what_is_left():
+    clock = _Clock()
+    interrupted, stubborn = _Bcast(clock, [], 100, stubborn=True), _Bcast(clock, [], 100, stubborn=True)
+
+    def wait(timeout=None):  # Ctrl-C again while Aegis waits for the first one
+        raise KeyboardInterrupt
+    interrupted.wait = wait
+    with patch.object(launcher.time, "monotonic", clock.monotonic), pytest.raises(KeyboardInterrupt):
+        launcher._stop_broadcasts([interrupted, stubborn])
+    assert interrupted.killed and stubborn.killed and clock.now == 0
