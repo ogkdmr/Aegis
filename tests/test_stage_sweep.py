@@ -1,6 +1,7 @@
 """tools/stage_sweep.py: what it deletes, what it evicts, and how a sweep runs."""
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -54,15 +55,18 @@ def test_evict_skips_files_it_cannot_open(sweep, tmp_path):
     assert sweep.cached_gb() >= 0
 
 
-def test_clean_runs_rm_on_every_node_and_fails_loudly(sweep, monkeypatch):
+def test_clean_runs_the_guarded_delete_on_every_node_and_fails_loudly(sweep, monkeypatch):
     calls = []
     monkeypatch.setattr(sweep.subprocess, "run",
                         lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
-    sweep.clean(["/dev/shm/Ergo", "/tmp/Ergo"])
-    assert calls == [["mpiexec", "-ppn", "1", "rm", "-rf", "--", "/dev/shm/Ergo", "/tmp/Ergo"]]
+    sweep.clean(["/dev/shm/Ergo", "/tmp/Ergo"], ["/tmp", "/dev/shm"], ["/lus/x/Ergo"])
+    ((cmd),) = calls
+    assert cmd[:7] == ["mpiexec", "-ppn", "1", sys.executable, str(TOOL), "--delete-here", cmd[6]]
+    assert json.loads(cmd[6]) == {"paths": ["/dev/shm/Ergo", "/tmp/Ergo"], "roots": ["/tmp", "/dev/shm"],
+                                  "sources": ["/lus/x/Ergo"]}
     monkeypatch.setattr(sweep.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1))
     with pytest.raises(SystemExit, match="cleaning failed"):
-        sweep.clean(["/tmp/Ergo"])
+        sweep.clean(["/tmp/Ergo"], ["/tmp"], [])
 
 
 def test_a_sweep_runs_in_order_records_each_run_and_cleans_between(sweep, tmp_path, monkeypatch):
@@ -73,7 +77,7 @@ def test_a_sweep_runs_in_order_records_each_run_and_cleans_between(sweep, tmp_pa
     monkeypatch.setattr(sweep, "evict", lambda files: events.append("evict"))
     monkeypatch.setattr(sweep, "stage_weights",
                         lambda c, plan: events.append(f"stage {c.stage_streams}"))
-    monkeypatch.setattr(sweep, "clean", lambda paths: events.append(f"clean {' '.join(paths)}"))
+    monkeypatch.setattr(sweep, "clean", lambda paths, roots, sources: events.append(f"clean {' '.join(paths)}"))
     out = tmp_path / "sweep.jsonl"
     monkeypatch.setattr(sys, "argv", ["stage_sweep.py", "--config", "c.yaml", "--streams", "4,8",
                                       "--out", str(out), "--keep-last"])
@@ -110,3 +114,55 @@ def test_a_source_is_never_deleted(sweep, tmp_path):
     # A source elsewhere in the stage dir is fine: its copy goes to another path.
     ok = StagePlan(copies=[Copy(nested, str(node_tmp / "Ergo2"), 1)])
     assert sweep.staged_paths(ok, [str(node_tmp)]) == [str(node_tmp / "Ergo2")]
+
+
+def _shared_hub(tmp_path):
+    """A node-local stage root whose hf_home/hub is a symlink to a shared dir."""
+    root, shared = tmp_path / "node_tmp", tmp_path / "lus" / "hub"
+    (shared / "models--x").mkdir(parents=True)
+    (root / "hf_home").mkdir(parents=True)
+    (root / "hf_home" / "hub").symlink_to(shared)
+    return root, shared
+
+
+def test_cleanup_paths_are_resolved_before_anything_is_staged(sweep, tmp_path):
+    # Copilot review on PR #8 (P1): the containment check was lexical, so a
+    # target under a symlinked parent (hf_home/hub -> a shared filesystem)
+    # passed, and rm -rf deleted through the link.
+    root, shared = _shared_hub(tmp_path)
+    plan = StagePlan(copies=[Copy(Path("/lus/src/models--x"), f"{root}/hf_home/hub/models--x", 1)])
+    with pytest.raises(SystemExit, match=f"not strictly inside .*{root.name}"):
+        sweep.staged_paths(plan, [str(root)])
+    assert (shared / "models--x").is_dir()
+
+
+def _delete_here(tmp_path, paths, roots, sources=()):
+    spec = json.dumps({"paths": [str(p) for p in paths], "roots": [str(r) for r in roots],
+                       "sources": [str(s) for s in sources]})
+    env = {**os.environ, "PYTHONPATH": str(TOOL.parents[1] / "src")}
+    return subprocess.run([sys.executable, str(TOOL), "--delete-here", spec],
+                          capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60)
+
+
+def test_each_node_resolves_and_checks_what_it_deletes(sweep, tmp_path):
+    root, shared = _shared_hub(tmp_path)
+    staged = root / "Ergo"
+    (staged / "sub").mkdir(parents=True)
+    (staged / "sub" / "shard").write_text("x")
+    outside = tmp_path / "lus" / "keep"
+    outside.mkdir()
+    link = root / "link"
+    link.symlink_to(outside)  # removed itself, as rm -rf does, never what it points to
+    run = _delete_here(tmp_path, [staged, link], [root])
+    assert run.returncode == 0, run.stderr
+    assert not staged.exists() and not link.is_symlink() and outside.is_dir()
+    # A path that resolves outside the roots on this node is refused, and
+    # nothing is deleted, the paths that are fine included.
+    other = root / "Other"
+    other.mkdir()
+    run = _delete_here(tmp_path, [other, root / "hf_home" / "hub" / "models--x"], [root])
+    assert run.returncode == 1 and "not strictly inside" in run.stderr
+    assert other.is_dir() and (shared / "models--x").is_dir()
+    # So is a source, even under a root.
+    run = _delete_here(tmp_path, [other], [root], sources=[other])
+    assert run.returncode == 1 and "source" in run.stderr and other.is_dir()

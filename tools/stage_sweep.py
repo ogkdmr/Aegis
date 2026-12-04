@@ -11,9 +11,11 @@ For each N in --streams, in that order:
 2. stage the config's models with stage_streams=N through
    aegis.launcher.stage_weights: the same broadcasts to every node of the job
    that `aegis launch` runs;
-3. record the wall time and GB/s, then delete the staged copies on every node
-   (`mpiexec -ppn 1 rm -rf`, only on paths strictly inside the config's
-   stage_dirs or hf_home), so the next run starts from nothing.
+3. record the wall time and GB/s, then delete the staged copies on every node,
+   so the next run starts from nothing. Each node runs this tool with
+   --delete-here, which resolves the paths on that node and deletes only
+   those strictly inside the config's stage_dirs or hf_home, and none that is
+   or holds a copy's source (see refusals()).
 
 Run it on the job's head node, where the broadcasts' rank 0 reads the source;
 it needs mpiexec and mpicc, as `aegis launch` does (tools/pbs_stage_sweep.sh
@@ -24,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -68,34 +71,76 @@ def evict(files: list[Path]) -> None:
             os.close(fd)
 
 
-def staged_paths(plan: StagePlan, roots: list[str]) -> list[str]:
-    """The plan's targets and served dirs, each strictly inside one of *roots*.
+def _as_deleted(path: str) -> str | None:
+    """What deleting *path* removes, its parent resolved on this node. Like
+    rm, it removes a symlink itself, not what the link points to. None for a
+    path that does not end in a name ("/tmp/", "x/..")."""
+    head, name = os.path.split(path)
+    return None if name in ("", ".", "..") else os.path.join(os.path.realpath(head or "."), name)
 
-    None may be, hold or lie inside a copy's source: a source already in a
-    stage dir (e.g. /tmp/Ergo with stage_dirs [/tmp]) is its own target, and
-    deleting it would lose the original.
+
+def _within(path: str, root: str) -> bool:
+    return os.path.commonpath([path, root]) == root
+
+
+def refusals(paths: list[str], roots: list[str], sources: list[str]) -> list[str]:
+    """Why deleting each of *paths* on this node would be unsafe; none if it is safe.
+
+    Everything is resolved on the node that deletes, so a symlinked parent
+    (e.g. hf_home/hub linked to a shared filesystem) cannot lead outside: what
+    is deleted must lie strictly inside a resolved root. It also must not be,
+    hold or lie inside a copy's source, resolved or as named. A source already
+    in a stage dir (e.g. /tmp/Ergo with stage_dirs [/tmp]) is its own target.
     """
-    paths = sorted({c.target for c in plan.copies} | set(plan.links))
-    sources = sorted({os.path.realpath(c.source) for c in plan.copies})
+    real_roots = [os.path.realpath(r) for r in roots]
+    keep = sorted({os.path.realpath(s) for s in sources} | {d for d in map(_as_deleted, sources) if d})
+    problems = []
     for p in paths:
-        resolved = os.path.normpath(p)
-        if not any(resolved.startswith(os.path.normpath(r) + os.sep) for r in roots):
-            raise SystemExit(f"refusing to delete {p}: not inside {roots}")
-        real = os.path.realpath(p)
-        for source in sources:
-            if os.path.commonpath([real, source]) in (real, source):
-                raise SystemExit(f"refusing to delete {p}: it is, holds or lies inside the source {source}")
+        victim = _as_deleted(p)
+        if victim is None or not any(_within(victim, r) and victim != r for r in real_roots):
+            problems.append(f"refusing to delete {p}: {victim or p} is not strictly inside {real_roots}")
+            continue
+        held = [s for s in keep if _within(victim, s) or _within(s, victim)]
+        if held:
+            problems.append(f"refusing to delete {p}: it is, holds or lies inside the source {held[0]}")
+    return problems
+
+
+def staged_paths(plan: StagePlan, roots: list[str]) -> list[str]:
+    """The plan's targets and served dirs, checked on this node by refusals()."""
+    paths = sorted({c.target for c in plan.copies} | set(plan.links))
+    problems = refusals(paths, roots, [str(c.source) for c in plan.copies])
+    if problems:
+        raise SystemExit("\n".join(problems))
     return paths
 
 
-def clean(paths: list[str]) -> None:
-    """Delete *paths* on every node of the job."""
-    cmd = ["mpiexec", "-ppn", "1", "rm", "-rf", "--", *paths]
+def delete_here(paths: list[str], roots: list[str], sources: list[str]) -> int:
+    """Delete *paths* on this node, unless refusals() finds any of them unsafe here."""
+    problems = refusals(paths, roots, sources)
+    if problems:
+        print(f"{os.uname().nodename}: " + "\n".join(problems), file=sys.stderr)
+        return 1
+    for victim in map(_as_deleted, paths):
+        if os.path.isdir(victim) and not os.path.islink(victim):
+            shutil.rmtree(victim)
+        elif os.path.lexists(victim):
+            os.unlink(victim)
+    return 0
+
+
+def clean(paths: list[str], roots: list[str], sources: list[str]) -> None:
+    """Delete *paths* on every node of the job: each node runs delete_here(),
+    which checks them against its own filesystem first."""
+    spec = json.dumps({"paths": paths, "roots": roots, "sources": sources})
+    cmd = ["mpiexec", "-ppn", "1", sys.executable, str(Path(__file__).resolve()), "--delete-here", spec]
     if subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode != 0:
-        raise SystemExit(f"cleaning failed: {' '.join(cmd)}")
+        raise SystemExit(f"cleaning failed on a node, for {paths}")
 
 
-def main() -> None:
+def main() -> int | None:
+    if sys.argv[1:2] == ["--delete-here"]:  # clean() runs this on every node
+        return delete_here(**json.loads(sys.argv[2]))
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", required=True)
     ap.add_argument("--streams", default="4,8,2", help="comma-separated stage_streams values, run in order")
@@ -133,7 +178,7 @@ def main() -> None:
         if a.out:
             Path(a.out).write_text("".join(json.dumps(r) + "\n" for r in rows))
         if not (a.keep_last and i == len(streams) - 1):
-            clean(paths)
+            clean(paths, roots, [str(c.source) for c in plan.copies])
     best = min(rows, key=lambda r: r["seconds"])
     print(f"SWEEP best: stage_streams={best['streams']} ({best['seconds']} s, {best['GBps']} GB/s)", flush=True)
 
