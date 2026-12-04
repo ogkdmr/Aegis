@@ -264,8 +264,12 @@ def validate_config(config: AegisConfig) -> None:
             )
 
 
-def load_config(path: str | Path) -> AegisConfig:
-    """Load an AegisConfig from a YAML file."""
+def load_config(path: str | Path, validate: bool = True) -> AegisConfig:
+    """Load an AegisConfig from a YAML file.
+
+    validate=False leaves validation to the caller: the CLI first merges
+    its flags, which may complete or fix the file's settings.
+    """
     path = Path(path)
     with open(path) as f:
         data = yaml.safe_load(f) or {}
@@ -300,7 +304,8 @@ def load_config(path: str | Path) -> AegisConfig:
 
     config = AegisConfig(**filtered, models=model_configs)
     _normalize_models(config)
-    validate_config(config)
+    if validate:
+        validate_config(config)
     return config
 
 

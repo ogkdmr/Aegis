@@ -86,3 +86,23 @@ def test_model_settings_without_any_model_name_are_an_error(tmp_path, monkeypatc
         _submit_dry_run(tmp_path, monkeypatch, capsys, "--config", str(cfg))
     assert exit_.value.code == 1
     assert "pass --model or set model:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("tp,pp,cli_pp,nodes", [(6, 3, "2", 1), (4, 5, "6", 2)])
+def test_cli_flags_can_fix_a_layout_the_file_alone_gets_wrong(tmp_path, monkeypatch, capsys, tp, pp, cli_pp, nodes):
+    # Copilot review on PR #7: load_config() validated the file before the
+    # CLI overrides were merged, so TP=6 x PP=3 (18 tiles) was rejected even
+    # with --pipeline-parallel-size 2 (12 tiles, valid).
+    cfg = tmp_path / "bad_alone.yaml"
+    cfg.write_text(f"account: A\nmodels:\n  - model: m\n    tensor_parallel_size: {tp}\n    pipeline_parallel_size: {pp}\n")
+    script = _submit_dry_run(tmp_path, monkeypatch, capsys, "--config", str(cfg), "--pipeline-parallel-size", cli_pp)
+    assert f"#PBS -l select={nodes}\n" in script
+    assert _embedded_models(script)[0]["pipeline_parallel_size"] == int(cli_pp)
+
+
+def test_library_callers_of_load_config_are_still_validated(tmp_path):
+    from aegis.config import load_config
+    cfg = tmp_path / "bad.yaml"
+    cfg.write_text("models:\n  - model: m\n    tensor_parallel_size: 6\n    pipeline_parallel_size: 3\n")
+    with pytest.raises(ValueError, match="multiple of 12"):
+        load_config(cfg)

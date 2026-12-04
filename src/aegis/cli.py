@@ -104,7 +104,8 @@ def _build_config(args) -> AegisConfig:
     """Build an AegisConfig from a config file + CLI overrides."""
     try:
         if args.config:
-            config = load_config(args.config)
+            # Validated below, once the CLI flags are merged in.
+            config = load_config(args.config, validate=False)
         else:
             config = AegisConfig()
         merge_cli_args(config, args)
