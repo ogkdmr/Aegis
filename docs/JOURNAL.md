@@ -13,14 +13,15 @@ Read this before working on the `ergo-support` branch, and append to it after. E
 **Where.** Branch `ergo-support` of `ogkdmr/Aegis` in the worktree `~/wt/aegis-ergo` (based on main `3ee0bd2`). Draft PR: https://github.com/ogkdmr/Aegis/pull/7. Do not modify `~/phd/Aegis`: ExaForge's env imports it as an editable install.
 
 **State.**
-- Implemented and unit-tested (`pytest`: 250 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
+- Implemented and unit-tested (`pytest`: 259 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
 - Reviews found and fixed:
   - eight problems from an independent review;
   - seven from GitHub Copilot's inline review of PR #7;
   - seven more from Copilot's PR-conversation reviews;
   - two from Copilot's round 4;
   - four from round 5, plus the leftover values from main that its audit had listed;
-  - two from round 6.
+  - two from round 6;
+  - five from round 7, the final round.
 
   See the 2026-12-03 review entry and the Copilot entries below.
 - Defaults reproduce main's rendered scripts byte for byte (`tests/golden/`). There are two intended exceptions:
@@ -288,4 +289,27 @@ Round 6 (04:54Z, HEAD `08a4894`) found two P2s, both in code this PR adds, and b
    - Tests: `test_staging.py::test_shards_linked_from_outside_the_checkpoint_are_dereferenced`, `::test_linked_shards_are_placed_like_other_shards` and `test_bcast.py::test_dereference_copies_the_link_target`.
 
 **Stopping rule (coordinator).** If the next Copilot review finds no new P1 or P2 in this PR's code, the PR is merged.
+
+## 2026-12-04: Copilot round 7 on PR #7 (final round), five fixes and two deferred
+Round 7 (05:39Z, HEAD `d2f667e`) listed nine items. By the coordinator's call this is the final round: after it, #7 merges once a final Aurora staging run at the resulting HEAD passes. Five items were fixed, in the separate clone as before, each in one commit with a regression test that fails on the previous code; the suite went from 250 to 259.
+
+1. **P1, the bench image basename went unquoted into the ranks' inner `bash -c`** (`d1bc458`). A name like `evil;touch${IFS}MARKER;#` ran shell syntax on every rank. It is now quoted for that inner shell, and so is the conda activate path, which comes from main. Tests: `test_bench_command.py`, which runs the real inner command with stub binaries.
+2. **P2, the health wait** (`8fc9537`).
+   - Before: results were settled only after a whole round of probes, so a fast failure could not retry while a slow probe ran.
+   - Now: each result is settled as it arrives (`concurrent.futures.wait`, `FIRST_COMPLETED`), and a failed endpoint is re-probed `poll_interval` later on its own schedule.
+   - An instance turns healthy only if its process is alive at that moment, and processes are checked again before returning.
+   - Tests: `test_fail_fast.py::test_fast_failures_retry_while_a_slow_probe_runs` (real time, about 1.2 s) and `::test_process_that_exits_during_its_last_probe_is_not_returned`.
+3. **P2, bcast treated tar exit 1 as success** (`748574f`). On create, exit 1 means a file changed while it was read, and tar pads the gap with zeros. Any non-zero exit now aborts. This reverses the round-1 choice (`8ac210b`) to tolerate warnings. I did not add a size check after staging, because tar's own status covers this case. Test: `test_bcast.py::test_tar_exit_status_1_fails_the_broadcast`, using a stub `tar` that exits 1.
+4. **P2, absolute in-tree links, and symlinked single-file sources** (`a26dcf2`).
+   - Absolute links inside a plain checkpoint are now dereferenced like external ones, so the staged copy never reads from the source filesystem.
+   - A `model_source` that is a symlink to a single file (e.g. a GGUF) is copied with `--dereference`.
+   - Verified with the real bcast.
+   - Tests: `test_staging.py::test_absolute_links_inside_the_checkpoint_are_dereferenced` and `::test_symlinked_single_file_source_is_copied_through_the_link`.
+5. **P2, the docs showed Ergo with decode graphs** (`6edeb18`). `configuration.md` and the README now match `configs/ergo.yaml`: eager, with the graph settings commented and the reason (the engine hung under concurrent long contexts, Ergo-Aurora-Deploy#4). Test: `test_docs.py`, which compares the documented examples with the shipped config.
+
+**Deferred** (the coordinator will file a follow-up issue):
+- Re-staging inside an existing allocation: copies whose target already exists are charged in full against free space, and a split plan can leave old shards behind.
+- The integrated benchmark: for a plain checkpoint it passes the served name (`ergo`) as the model, so the offline tokenizer lookup fails, and the model's plugin env is not forwarded to the benchmark ranks.
+
+**Merge gate.** Fast-forward `~/wt/aegis-ergo`, then run the final staging job at this HEAD. It is the first node run of bcast's `posix_spawn`, `--null`, `--dereference` and strict tar status.
 
