@@ -11,9 +11,9 @@
 # AEGIS_PY is a python with Aegis's dependencies (default python3); this checkout's src/ is put
 # first on PYTHONPATH, so its aegis runs. LAUNCH=1 (default) runs `aegis launch` with the config
 # after the sweep, lists /v1/models on every endpoint and shuts the endpoints down.
-# Results: logs/stage_sweep/<jobid>/ (sweep.jsonl, sweep.log, launch.log).
+# Results: local_runs/stage_sweep/<jobid>/ (sweep.jsonl, sweep.log, launch.log).
 REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
-OUT=$REPO/logs/stage_sweep/${PBS_JOBID%%.*}
+OUT=$REPO/local_runs/stage_sweep/${PBS_JOBID%%.*}
 mkdir -p $OUT && cd $OUT
 # A non-login zsh has no Aurora modules: mpiexec and mpicc come with the frameworks module.
 . /etc/zsh.zshrc.local 2>/dev/null || . /etc/profile

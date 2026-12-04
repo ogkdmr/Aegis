@@ -16,3 +16,6 @@ tools/bcast
 
 # Packed Conda Environments
 assets
+
+# Run outputs: the default endpoints file, stage-sweep results
+local_runs/
