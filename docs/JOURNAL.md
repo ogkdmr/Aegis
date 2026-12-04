@@ -13,8 +13,13 @@ Read this before working on the `ergo-support` branch, and append to it after. E
 **Where.** Branch `ergo-support` of `ogkdmr/Aegis` in the worktree `~/wt/aegis-ergo` (based on main `3ee0bd2`). Draft PR: https://github.com/ogkdmr/Aegis/pull/7. Do not modify `~/phd/Aegis`: ExaForge's env imports it as an editable install.
 
 **State.**
-- Implemented and unit-tested (`pytest`: 183 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
-- An independent review found eight problems, and GitHub Copilot's review of PR #7 found seven more; all fixed (see the 2026-12-03 review entry and the Copilot entry below).
+- Implemented and unit-tested (`pytest`: 203 passed). Every item of the four issues is done, plus multi-dir staging (`stage_dirs`) for checkpoints larger than one tmpfs.
+- Reviews found and fixed:
+  - eight problems from an independent review;
+  - seven from GitHub Copilot's inline review of PR #7;
+  - seven more from Copilot's PR-conversation reviews.
+
+  See the 2026-12-03 review entry and the Copilot entries below.
 - Defaults reproduce main's rendered scripts byte for byte (`tests/golden/`). There are two intended exceptions:
   - the conda-mode `OCL_ICD_*` path now comes from `$CMPLR_ROOT`;
   - the PBS script now has `aegis launch ... || exit 1`.
@@ -203,4 +208,19 @@ Copilot left seven inline comments on PR #7. Each was valid on inspection. Each 
 **Lessons.**
 - Earlier fixes guarded inputs, but path handling was trusted at every layer between the YAML and the shell: Python string formatting, the Jinja template, C `snprintf` into `popen`. Quote or argv-ify at each boundary.
 - A test of a dangerous input ("/") must not itself be able to do the dangerous thing on old code.
+
+## 2026-12-04: Copilot conversation reviews of PR #7, seven more fixes
+Besides inline comments, Copilot posts reviews as PR conversation comments: every `@copilot` mention starts its cloud agent. The 03:00Z and 03:05Z reviews listed six open items. The 03:05Z one also noted that a token in a model's `env` is serialized. All seven were valid. Each got one commit with a regression test that fails on the previous code; the suite went from 184 to 203.
+
+1. **P1: split staging could copy a source onto itself on a secondary stage dir** (`5a14c1a`). With `model_source: /dev/shm/Ergo` and `stage_dirs: [/tmp, /dev/shm]`, the `/dev/shm` copy targeted its source without `--no-root-write` and counted its bytes again; only the primary was checked. Now every stage dir is checked. Test: `test_staging.py::test_split_staging_never_copies_a_source_onto_itself`.
+2. **A top-level `startup_timeout` beat `--startup-timeout`** (`535fdbc`). The single-model synthesis copied it into the model entry, which the launch prefers. At the top level it is now always the global. This also removed a bogus "ignored setting" warning for configs with a `models` list. Test: `test_cli_overrides.py::test_cli_startup_timeout_wins_over_a_top_level_one`.
+3. **A defaults YAML without `model:` lost its model settings** when `--model` named the model (`c1a0093`). Top-level model settings now always form the entry that `--model` names; an entry left without a name is an error. Tests: `test_cli_overrides.py::test_model_settings_wait_for_a_model_name_from_the_cli` and `::test_model_settings_without_any_model_name_are_an_error`.
+4. **Conda capacity reserved only the archive**, while the env is unpacked next to it (`706ba2b`). The unpacked size is now measured once per archive and cached in `$XDG_CACHE_HOME/aegis`. The old vllm_oss pack: 4.85 GB unpacks to 13.75 GB (x2.84), and reading it takes 48 s. Tests: `test_staging.py::test_conda_capacity_includes_the_unpacked_env` and `::test_unpacked_size_is_measured_once_per_archive`.
+5. **`frameworks_module` was interpreted as shell syntax** in `module load`, its double-quoted error message and the PBS bench line (`fcc674d`). Quoting would not have covered the double-quoted message, so the value is validated as one Lmod module name. Tests: `test_config.py::test_frameworks_module_must_be_one_module_name` and `::test_real_module_names_are_accepted`.
+6. **`download_weights` without `model_source`, combined with `stage_weights: false`**, downloads to the launch node only (`c082364`). It is now a config error. Tests: `test_config.py::test_unstaged_download_into_the_node_local_cache_is_rejected` and `::test_unstaged_download_into_a_shared_model_source_is_fine`.
+7. **`env: {HF_TOKEN: ...}`** was written into the generated job and instance scripts (`be09b30`). `HF_TOKEN` and `HUGGING_FACE_HUB_TOKEN` in `env` are now rejected. Test: `test_hf_token.py::test_token_in_a_model_env_is_rejected`.
+
+**Lessons.**
+- Settings that exist at two levels (a global and a per-model `startup_timeout`, top-level and per-entry model fields) need one owner per level. Test the precedence with a CLI override, not just with a file.
+- The `stage_dirs` self-copy guard had the same shape as an earlier fix (primary only). When fixing a class of bug, check every place it can occur.
 
