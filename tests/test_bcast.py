@@ -3,6 +3,7 @@ import filecmp
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -115,6 +116,32 @@ def test_tar_exit_status_1_fails_the_broadcast(bcast, tmp_path):
     assert "tar error" in run.stderr
 
 
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_mode_gives_a_listed_copys_dir_the_mode_a_whole_tree_copy_gets(bcast, tmp_path):
+    # Copilot review on PR #8 (P1): bcast created the target of a listed copy
+    # 0777 less the umask, so a 0700 checkpoint was staged world-readable.
+    ckpt = _checkpoint(tmp_path)
+    ckpt.chmod(0o700)
+    run = _run(bcast, str(ckpt), str(tmp_path / "whole"))  # the one-stream copy, for reference
+    assert run.returncode == 0, run.stdout + run.stderr
+    expected = _mode(tmp_path / "whole" / ckpt.name)
+    assert expected == 0o700
+    listing = tmp_path / "all.list"
+    listing.write_bytes(b"".join(os.fsencode(n) + b"\0" for n in sorted(os.listdir(ckpt))))
+    target = tmp_path / "node tmp" / ckpt.name
+    for existing in (None, 0o755):  # created, then an existing, wider dir narrowed as tar does
+        if existing:
+            target.chmod(existing)
+        run = _run(bcast, "--mode", "700", "--files-from", str(listing), str(ckpt), str(target))
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert _mode(target) == expected and sorted(os.listdir(target)) == sorted(os.listdir(ckpt))
+    for bad in ("9", "abc", "", "10000"):
+        assert _run(bcast, "--mode", bad, "--files-from", str(listing), str(ckpt), str(target)).returncode != 0
+
+
 # Stand-in for tar on PATH: extractions wait until all of them have started,
 # then take their stream slowly, so they really write into one dir at once.
 _GATED_TAR = """#!/bin/bash
@@ -148,6 +175,7 @@ def test_concurrent_listed_copies_into_one_dir(bcast, tmp_path):
     for i in range(3, 9):
         (ckpt / f"model-0000{i}-of-00008.safetensors").write_bytes(bytes([i]) * 50_000 * i)
     (ckpt / "alias.json").symlink_to("config.json")
+    ckpt.chmod(0o700)
     names = sorted(os.listdir(ckpt))
     target = tmp_path / "node tmp" / "Ckpt v2"  # does not exist yet
     stubs, log = tmp_path / "stubs", tmp_path / "tar log"
@@ -161,7 +189,7 @@ def test_concurrent_listed_copies_into_one_dir(bcast, tmp_path):
     for j in range(4):
         listing = tmp_path / f"{j}_Ckpt v2.list"
         listing.write_bytes(b"".join(os.fsencode(n) + b"\0" for n in names[j::4]))
-        cmd = shlex.join([str(bcast), "--files-from", str(listing), str(ckpt), str(target)])
+        cmd = shlex.join([str(bcast), "--mode", "700", "--files-from", str(listing), str(ckpt), str(target)])
         script += f"{cmd} & pids+=($!); "
     script += 'rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc'
     run = _login_shell(script)
@@ -180,4 +208,4 @@ def test_concurrent_listed_copies_into_one_dir(bcast, tmp_path):
                 assert filecmp.cmp(src, dst, shallow=False), dst
             else:
                 assert dst.is_dir() and not dst.is_symlink()
-    assert sorted(os.listdir(target)) == names
+    assert sorted(os.listdir(target)) == names and _mode(target) == 0o700

@@ -3,6 +3,7 @@ import itertools
 import os
 import re
 import shlex
+import stat
 import subprocess
 from collections import namedtuple
 from pathlib import Path
@@ -276,10 +277,11 @@ def test_split_broadcasts_then_links(tmp_path, node):
     cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
     plan = plan_staging(cfg, node["mounts"])
     primary, secondary, links = _stage(cfg, plan, tmp_path)
-    assert primary[0] == "--files-from" and primary[2:] == [str(ckpt), f"{node['tmp']}/Ergo"]
-    assert Path(primary[1]).read_bytes().decode().split("\0")[:-1] == plan.copies[0].entries
-    assert secondary[0] == "--files-from" and secondary[2:] == [str(ckpt), f"{node['shm']}/Ergo"]
-    assert Path(secondary[1]).read_bytes().decode().split("\0")[:-1] == plan.copies[1].entries
+    mode = f"{stat.S_IMODE(ckpt.stat().st_mode):o}"
+    assert primary[:3] == ["--mode", mode, "--files-from"] and primary[4:] == [str(ckpt), f"{node['tmp']}/Ergo"]
+    assert Path(primary[3]).read_bytes().decode().split("\0")[:-1] == plan.copies[0].entries
+    assert secondary[:3] == ["--mode", mode, "--files-from"] and secondary[4:] == [str(ckpt), f"{node['shm']}/Ergo"]
+    assert Path(secondary[3]).read_bytes().decode().split("\0")[:-1] == plan.copies[1].entries
     tree, dest = links
     assert dest == node["tmp"] and Path(tree).name == "Ergo"
     assert {p.name: os.readlink(p) for p in Path(tree).iterdir()} == plan.links[f"{node['tmp']}/Ergo"]
@@ -375,7 +377,8 @@ def test_symlinked_source_is_copied_through_the_link(tmp_path, node):
     assert copy.entries == sorted(os.listdir(real))  # bcast --files-from: tar -C follows the link
     assert copy.nbytes == staging.tree_bytes(real) > 626 * GB
     (args,) = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
-    assert args[0] == "--files-from" and args[2:] == [str(link), f"{node['tmp']}/Ergo"]
+    mode = f"{stat.S_IMODE(real.stat().st_mode):o}"  # the linked dir's own mode
+    assert args[:3] == ["--mode", mode, "--files-from"] and args[4:] == [str(link), f"{node['tmp']}/Ergo"]
 
 
 def test_apptainer_sandbox_dir_is_accepted(tmp_path, node):
@@ -474,7 +477,7 @@ def test_file_lists_are_nul_separated(tmp_path, node):
     cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
     plan = plan_staging(cfg, node["mounts"])
     primary_args = _stage(cfg, plan, tmp_path)[0]
-    listed = Path(primary_args[1]).read_bytes()
+    listed = Path(primary_args[primary_args.index("--files-from") + 1]).read_bytes()
     assert listed == b"".join(os.fsencode(e) + b"\0" for e in plan.copies[0].entries)
     assert "evil\n.." in plan.copies[0].entries and ".." not in plan.copies[0].entries
 
@@ -739,9 +742,10 @@ def test_one_stream_keeps_todays_commands_order_and_output(tmp_path, node, capsy
          patch.object(launcher.time, "monotonic", side_effect=itertools.count(0, 2.5)):
         calls = _stage(cfg, plan, tmp_path)
     stage, tmp_ergo, shm_ergo = tmp_path / "run" / "stage", f"{node['tmp']}/Ergo", f"{node['shm']}/Ergo"
+    mode = f"{stat.S_IMODE(ckpt.stat().st_mode):o}"  # since PR #8's review: the source dir's mode
     assert calls == [
-        ["--files-from", str(stage / "0_Ergo.list"), str(ckpt), tmp_ergo],
-        ["--files-from", str(stage / "1_Ergo.list"), str(ckpt), shm_ergo],
+        ["--mode", mode, "--files-from", str(stage / "0_Ergo.list"), str(ckpt), tmp_ergo],
+        ["--mode", mode, "--files-from", str(stage / "1_Ergo.list"), str(ckpt), shm_ergo],
         [str(stage / "links" / "Ergo"), node["tmp"]],
     ]
     first, second = (c.nbytes / GB for c in plan.copies)
@@ -906,3 +910,23 @@ def test_a_second_interrupt_kills_what_is_left():
     with patch.object(launcher.time, "monotonic", clock.monotonic), pytest.raises(KeyboardInterrupt):
         launcher._stop_broadcasts([interrupted, stubborn])
     assert interrupted.killed and stubborn.killed and clock.now == 0
+
+
+def test_listed_copies_give_their_dirs_the_source_mode(tmp_path, node):
+    # Copilot review on PR #8 (P1): a listed archive holds a dir's entries, not
+    # the dir, so bcast created the target 0777 less the umask, and a 0700
+    # checkpoint was staged readable by everyone. A whole-tree copy keeps 0700.
+    # The final links broadcast also gave the served dir its tree's mode.
+    ckpt = make_ergo(tmp_path)
+    ckpt.chmod(0o700)
+    cfg = _ergo_config(ckpt, [node["tmp"], node["shm"]])
+    primary, secondary, links = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
+    assert primary[:2] == secondary[:2] == ["--mode", "700"]
+    assert "--mode" not in links and stat.S_IMODE(os.stat(links[0]).st_mode) == 0o700
+    cfg = _ergo_config(ckpt, [node["tmp"]])
+    cfg.stage_streams = 4  # one stage dir, split: listed too
+    procs, _, _, _ = _stage_in_streams(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
+    assert len(procs) == 4 and all(p.args[:2] == ["--mode", "700"] for p in procs)
+    cfg.stage_streams = 1  # copied whole: tar keeps the mode itself
+    (whole,) = _stage(cfg, plan_staging(cfg, node["mounts"]), tmp_path)
+    assert whole == [str(ckpt), node["tmp"]]

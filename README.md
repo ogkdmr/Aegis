@@ -212,4 +212,4 @@ Reference documentation for manual setup on each platform:
 
 ## Tools
 
-- **`tools/bcast.c`** — MPI-based tool for efficiently broadcasting model weights to all compute nodes via `tar` streaming. `--files-from LIST` sends only the listed entries of the source.
+- **`tools/bcast.c`** — MPI-based tool for efficiently broadcasting model weights to all compute nodes via `tar` streaming. `--files-from LIST` sends only the listed entries of the source, and `--mode` gives the target dir the source's permissions.

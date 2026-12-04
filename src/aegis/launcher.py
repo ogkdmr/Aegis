@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -213,6 +214,12 @@ _STREAM_POLL = 0.5  # seconds between checks on running broadcasts
 _STOP_GRACE = 30    # seconds a terminated broadcast gets to exit before it is killed
 
 
+def _dir_mode(path: Path) -> str:
+    """The permissions a whole-tree copy gives *path* staged, for bcast --mode
+    (tar, extracting as a user, drops setuid, setgid and sticky)."""
+    return f"{stat.S_IMODE(os.stat(path).st_mode) & 0o777:o}"
+
+
 def _gbps(nbytes: int, seconds: float) -> str:
     """A transfer rate for the staging report."""
     return f"{nbytes / GB / seconds:.2f} GB/s" if seconds > 0 else "-- GB/s"
@@ -337,7 +344,9 @@ def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float |
             listing = work / f"{i}_{copy.source.name}.list"
             # NUL-terminated (read with tar --null): a name may contain newlines.
             listing.write_bytes(b"".join(os.fsencode(e) + b"\0" for e in copy.entries))
-            args += ["--files-from", str(listing), str(copy.source), copy.target]
+            # The archive holds the entries, not the dir: give it the source's mode.
+            args += ["--mode", _dir_mode(copy.source),
+                     "--files-from", str(listing), str(copy.source), copy.target]
         jobs.append((copy, label, args))
 
     t_total = time.monotonic()
@@ -349,11 +358,14 @@ def stage_weights(config: AegisConfig, plan: StagePlan | None = None) -> float |
     else:
         _bcast_streams(bcast_bin, jobs, streams)
 
+    sources = {copy.target: copy.source for copy in plan.copies}
     for served_dir, links in plan.links.items():
         # Build the symlinks once on the shared filesystem; bcast copies them as links.
         tree = work / "links" / Path(served_dir).name
         shutil.rmtree(tree, ignore_errors=True)
         tree.mkdir(parents=True)
+        # tar gives the served dir the tree's mode: keep the source's.
+        tree.chmod(int(_dir_mode(sources[served_dir]), 8))
         for name, shard in links.items():
             (tree / name).symlink_to(shard)
         print(f"Linking {len(links)} shard(s) into {served_dir}", file=sys.stderr)

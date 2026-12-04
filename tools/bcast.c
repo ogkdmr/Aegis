@@ -73,8 +73,8 @@ static int finish(FILE *stream, pid_t pid)
     return status;
 }
 
-/* mkdir -p */
-static int make_dirs(const char *path)
+/* mkdir -p, the last directory with mode (the umask applies) */
+static int make_dirs(const char *path, mode_t mode)
 {
     char *dir = strdup(path);
     int rc = 0;
@@ -85,7 +85,7 @@ static int make_dirs(const char *path)
             *p = '/';
         }
     }
-    if (rc == 0 && mkdir(dir, 0777) != 0 && errno != EEXIST) rc = -1;
+    if (rc == 0 && mkdir(dir, mode) != 0 && errno != EEXIST) rc = -1;
     free(dir);
     return rc;
 }
@@ -97,6 +97,9 @@ int main(int argc, char **argv) {
     unsigned long long total_bytes = 0;
     int no_root_write = 0;
     int dereference = 0;
+    int dest_mode = -1;  /* --mode, or -1 (none) or -2 (invalid) */
+    mode_t mask = umask(0);  /* read before MPI_Init can start threads */
+    umask(mask);
 
     clock_gettime(CLOCK_MONOTONIC, &start);
 
@@ -111,6 +114,11 @@ int main(int argc, char **argv) {
             dereference = 1;
         } else if (strcmp(argv[i], "--files-from") == 0 && i + 1 < argc) {
             files_from = strdup(argv[++i]);
+        } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+            char *end;
+            const char *arg = argv[++i];
+            long mode = strtol(arg, &end, 8);
+            dest_mode = (*arg && !*end && mode >= 0 && mode <= 0777) ? (int)mode : -2;
         } else {
             if (npos < 2) positional[npos] = i;
             npos++;
@@ -125,12 +133,14 @@ int main(int argc, char **argv) {
     MPI_Init(NULL, NULL);
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
-    if (npos < 1) {
+    if (npos < 1 || dest_mode == -2) {
         if (rank == 0) {
-            fprintf(stderr, "Usage: bcast [--no-root-write] [--dereference] [--files-from LIST] <src> [dest]\n"
+            fprintf(stderr, "Usage: bcast [--no-root-write] [--dereference] [--mode OCTAL] [--files-from LIST] <src> [dest]\n"
                             "  Copies <src> into <dest> on every rank. With --files-from, copies\n"
                             "  only the entries named in LIST (NUL-terminated paths relative to\n"
-                            "  <src>) into <dest>. --dereference copies what symlinks point to.\n");
+                            "  <src>) into <dest>. --dereference copies what symlinks point to.\n"
+                            "  --mode gives <dest> those permissions less the umask, created or\n"
+                            "  existing, as tar gives a directory it extracts.\n");
         }
         MPI_Finalize();
         return 1;
@@ -188,7 +198,11 @@ int main(int argc, char **argv) {
     pid_t dest_pid = 0;
 
     if (!skip_write) {
-        CHECK_ERROR(make_dirs(destdir) != 0, destdir);
+        CHECK_ERROR(make_dirs(destdir, dest_mode < 0 ? 0777 : (mode_t)dest_mode) != 0, destdir);
+        /* A listed copy's archive holds the entries, not <dest> itself, so it
+         * gets the mode here: an existing dir too, as tar overwrites it. */
+        if (dest_mode >= 0)
+            CHECK_ERROR(chmod(destdir, (mode_t)dest_mode & ~mask) != 0, destdir);
 
         char *untar_argv[] = {"tar", "-xf", "-", "-C", (char *)destdir, NULL};
         dest = spawn(untar_argv, 1, &dest_pid);
