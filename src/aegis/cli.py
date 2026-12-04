@@ -447,13 +447,14 @@ def cmd_bench(args) -> None:
         # Append --result-filename unquoted so ${PMIX_RANK} expands in the shell,
         # giving each rank a unique output file even within an SPMD group.
         cmd_str = shlex.join(vllm_args) + " --result-filename rank_${PMIX_RANK}.json"
+        # Paths are shell-quoted: rank_cmd is a second, inner shell command.
         if args.conda_env:
-            activate = f"source {args.conda_env}/bin/activate"
+            activate = f"source {shlex.quote(args.conda_env.rstrip('/') + '/bin/activate')}"
             parts = [activate, "export HF_HUB_OFFLINE=1", cmd_str]
             rank_cmd = ["bash", "-c", " && ".join(parts)]
         elif args.apptainer_image:
-            image_basename = os.path.basename(args.apptainer_image)
-            apptainer_cmd = f"apptainer exec /tmp/{image_basename} {cmd_str}"
+            image_basename = os.path.basename(args.apptainer_image.rstrip("/"))
+            apptainer_cmd = f"apptainer exec {shlex.quote('/tmp/' + image_basename)} {cmd_str}"
             parts = ["export HF_HUB_OFFLINE=1", apptainer_cmd]
             rank_cmd = ["bash", "-c", " && ".join(parts)]
         else:
