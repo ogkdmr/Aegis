@@ -109,6 +109,10 @@ class AegisConfig:
     # RAM (GB) that must stay available after staging into RAM-backed dirs
     ram_headroom_gb: float = 200.0
 
+    # Weight broadcasts run at once. With more than one, each copy of listed
+    # entries is split by size into up to this many. Each holds 1 GiB per node.
+    stage_streams: int = 1
+
     # Path to a conda environment containing the aegis package (for submit)
     aegis_env: Optional[str] = None
 
@@ -227,6 +231,9 @@ def validate_config(config: AegisConfig) -> None:
     config.stage_dirs = [str(Path(d)) for d in dirs]
     if len(set(config.stage_dirs)) != len(config.stage_dirs):
         raise ValueError(f"stage_dirs has duplicates: {dirs!r}")
+    streams = config.stage_streams
+    if isinstance(streams, bool) or not isinstance(streams, int) or streams < 1:
+        raise ValueError(f"stage_streams must be a positive integer, got {streams!r}")
     for m in config.models:
         name = m.model or "<unnamed model>"
         for attr in ("instances", "tensor_parallel_size", "pipeline_parallel_size"):
@@ -388,7 +395,7 @@ def config_to_yaml(config: AegisConfig) -> str:
         data["frameworks_module"] = config.frameworks_module
     if config.apptainer_image:
         data["apptainer_image"] = config.apptainer_image
-    for name in ("registry_port", "startup_timeout", "stage_dirs", "ram_headroom_gb"):
+    for name in ("registry_port", "startup_timeout", "stage_dirs", "ram_headroom_gb", "stage_streams"):
         if getattr(config, name) != getattr(defaults, name):
             data[name] = getattr(config, name)
 

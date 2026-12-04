@@ -61,6 +61,7 @@ def test_global_defaults():
     assert c.startup_timeout == 600
     assert c.stage_dirs == ["/tmp"]
     assert c.ram_headroom_gb == 200.0
+    assert c.stage_streams == 1
 
 
 def test_parse_contract_example(tmp_path):
@@ -166,6 +167,7 @@ def test_yaml_round_trip_of_every_new_field():
         registry_port=9000,
         stage_dirs=["/tmp", "/dev/shm"],
         ram_headroom_gb=300.0,
+        stage_streams=4,
         models=[ModelConfig(
             model="ergo",
             tensor_parallel_size=4,
@@ -186,7 +188,8 @@ def test_yaml_round_trip_of_every_new_field():
     back = AegisConfig(**{k: v for k, v in yaml.safe_load(text).items() if k != "models"},
                        models=[ModelConfig(**e) for e in yaml.safe_load(text)["models"]])
     assert back.models == c.models
-    for name in ("frameworks_module", "startup_timeout", "registry_port", "stage_dirs", "ram_headroom_gb"):
+    for name in ("frameworks_module", "startup_timeout", "registry_port", "stage_dirs", "ram_headroom_gb",
+                 "stage_streams"):
         assert getattr(back, name) == getattr(c, name)
 
 
@@ -200,7 +203,8 @@ def test_round_trip_through_load_config(tmp_path):
 def test_defaults_are_not_written():
     text = config_to_yaml(AegisConfig(models=[ModelConfig(model="m")]))
     assert yaml.safe_load(text)["models"] == [{"model": "m"}]
-    for name in ("startup_timeout", "registry_port", "stage_dirs", "ram_headroom_gb", "frameworks_module"):
+    for name in ("startup_timeout", "registry_port", "stage_dirs", "ram_headroom_gb", "frameworks_module",
+                 "stage_streams"):
         assert name not in text
 
 
@@ -229,6 +233,23 @@ def test_stage_dirs_are_normalized():
     c = AegisConfig(stage_dirs=["/tmp/", "/dev/shm"])
     validate_config(c)
     assert c.stage_dirs == ["/tmp", "/dev/shm"]
+
+
+@pytest.mark.parametrize("streams", [0, -1, True, 2.0, "4", None])
+def test_invalid_stage_streams(streams):
+    with pytest.raises(ValueError, match="stage_streams must be a positive integer"):
+        validate_config(AegisConfig(stage_streams=streams))
+
+
+def test_stage_streams_is_a_global_setting(tmp_path):
+    c = load_config(_write(tmp_path, """\
+        stage_dirs: [/tmp, /dev/shm]
+        stage_streams: 4
+        models:
+          - model: m
+        """))
+    assert c.stage_streams == 4
+    assert load_config(_write(tmp_path, config_to_yaml(c))).stage_streams == 4  # reaches the job
 
 
 @pytest.mark.parametrize("bad", [[True], [None], ["--x", ["y"]], "--max-model-len 4096"])
